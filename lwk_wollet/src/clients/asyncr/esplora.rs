@@ -6,11 +6,11 @@ use crate::clients::{EsploraClientBuilder, LastUnused};
 use crate::descriptor::url_encode_descriptor;
 use crate::BlindingPublicKey;
 use crate::{
-    cache::{Cache, Height, Timestamp, BATCH_SIZE},
+    cache::{Height, Timestamp, BATCH_SIZE},
     clients::Data,
     update::DownloadTxResult,
-    wollet::WolletState,
-    Chain, Error, Network, Update, Wollet, WolletDescriptor,
+    wollet::{ScanState, WolletState},
+    Chain, Error, Network, Update, WolletDescriptor,
 };
 use age::x25519::Recipient;
 use base64::Engine;
@@ -33,7 +33,7 @@ use std::{
     collections::{HashMap, HashSet},
     io::Write,
     str::FromStr,
-    sync::{atomic, Arc},
+    sync::Arc,
     time::Duration,
 };
 
@@ -46,7 +46,17 @@ pub use waterfalls::{WaterfallsReconnectingSubscription, WaterfallsSubscription}
 // the max page size in the response, so we know when we have to request another page
 const WATERFALLS_MAX_ADDRESSES: usize = 1_000;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Default)]
+struct WaterfallsCache {
+    server_recipient: Option<Recipient>,
+    /// Map of a descriptor to its encrypted descriptor.
+    /// This is used to avoid encrypting the descriptor field at every request, which causes
+    /// a different URL for each request (different salt) making HTTP caching ineffective.
+    /// It's a map because the same client can be used with effectively different descriptors.
+    encrypted_descriptors: HashMap<String, String>,
+}
+
+#[derive(Clone)]
 /// A blockchain backend implementation based on the
 /// [esplora HTTP API](https://github.com/blockstream/esplora/blob/master/API.md)
 /// But can also use the [waterfalls](https://github.com/RCasatta/waterfalls) endpoint to speed up the scan if supported by the server.
@@ -57,13 +67,7 @@ pub struct EsploraClient {
     broadcast_url: String,
     waterfalls: bool,
     pub(crate) utxo_only: bool,
-    waterfalls_server_recipient: Option<Recipient>,
-
-    /// Map of a descriptor to its encrypted descriptor.
-    /// This is used to avoid encrypting the descriptor field at every requst, which cause
-    /// to have a different URL for each request (different salt) which cause http caching to be ineffective.
-    /// It's a map because the same client can be used with effectively different descriptor.
-    waterfalls_encrypted_descriptors: HashMap<String, String>,
+    waterfalls_cache: Arc<std::sync::Mutex<WaterfallsCache>>,
 
     concurrency: usize,
 
@@ -90,6 +94,39 @@ pub struct EsploraClient {
 
     /// Maximum duration of a full scan
     scan_timeout: Duration,
+
+    /// Maximum number of attempts of a request answered with a status worth retrying
+    max_attempts: u32,
+}
+
+// Manual `Debug` that redacts the cached OAuth token: the derived one would print
+// the `Mutex<Option<String>>` content, leaking credentials into logs or error
+// output. It mirrors how `TokenProvider` redacts its own secret fields.
+impl std::fmt::Debug for EsploraClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EsploraClient")
+            .field("client", &self.client)
+            .field("base_url", &self.base_url)
+            .field("tip_hash_url", &self.tip_hash_url)
+            .field("broadcast_url", &self.broadcast_url)
+            .field("waterfalls", &self.waterfalls)
+            .field("utxo_only", &self.utxo_only)
+            .field("waterfalls_cache", &self.waterfalls_cache)
+            .field("concurrency", &self.concurrency)
+            .field(
+                "waterfalls_avoid_encryption",
+                &self.waterfalls_avoid_encryption,
+            )
+            .field("network", &self.network)
+            .field("requests", &self.requests)
+            .field("token_provider", &self.token_provider)
+            .field("token", &"<redacted>")
+            .field("timeout", &self.timeout)
+            .field("max_response_size", &self.max_response_size)
+            .field("scan_timeout", &self.scan_timeout)
+            .field("max_attempts", &self.max_attempts)
+            .finish()
+    }
 }
 
 impl EsploraClient {
@@ -102,19 +139,21 @@ impl EsploraClient {
             .expect("cannot fail with this configuration")
     }
 
-    pub(crate) async fn last_block_hash(&mut self) -> Result<elements::BlockHash, crate::Error> {
+    pub(crate) async fn last_block_hash(&self) -> Result<elements::BlockHash, crate::Error> {
         let response = self.get_with_retry(&self.tip_hash_url).await?;
         Ok(BlockHash::from_str(&self.read_text(response).await?)?)
     }
 
     /// Async version of [`crate::blocking::BlockchainBackend::tip()`]
-    pub async fn tip(&mut self) -> Result<elements::BlockHeader, crate::Error> {
+    ///
+    /// It takes only `&self`, so it can be called while a scan of the same client is in progress.
+    pub async fn tip(&self) -> Result<elements::BlockHeader, crate::Error> {
         let last_block_hash = self.last_block_hash().await?;
 
         self.header(last_block_hash).await
     }
 
-    async fn header(&mut self, last_block_hash: BlockHash) -> Result<elements::BlockHeader, Error> {
+    async fn header(&self, last_block_hash: BlockHash) -> Result<elements::BlockHeader, Error> {
         let header_url = format!("{}/block/{}/header", self.base_url, last_block_hash);
         let response = self.get_with_retry(&header_url).await?;
         let header_bytes = elements::hex::decode_to_vec(&self.read_text(response).await?)?;
@@ -391,8 +430,8 @@ impl EsploraClient {
     /// were detected.
     ///
     /// To scan beyond the gap limit use [`crate::clients::blocking::BlockchainBackend::full_scan_to_index()`] instead.
-    pub async fn full_scan(&mut self, wollet: &Wollet) -> Result<Option<Update>, Error> {
-        self.full_scan_to_index(wollet, 0).await
+    pub async fn full_scan<S: ScanState>(&self, state: &S) -> Result<Option<Update>, Error> {
+        self.full_scan_to_index(state, 0).await
     }
 
     /// Scan the blockchain for the scripts generated by a watch-only wallet up to a specified derivation index
@@ -411,31 +450,33 @@ impl EsploraClient {
     /// The whole scan is bounded by the configured scan timeout and fails with
     /// [`Error::ScanTimeout`] if it does not complete in time.
     ///
+    /// `state` is the wallet or a snapshot of it, like the [`crate::Wollet::state()`], or a
+    /// pointer, reference or lock guard to either (e.g. `&Arc<Wollet>`, `&MutexGuard<Wollet>`),
+    /// so that the wallet doesn't need to be borrowed, or locked, for the whole duration of the scan.
+    ///
     /// See [`crate::blocking::BlockchainBackend::full_scan_to_index()`] for a blocking version of this method.
-    pub async fn full_scan_to_index(
-        &mut self,
-        wollet: &Wollet,
+    pub async fn full_scan_to_index<S: ScanState>(
+        &self,
+        state: &S,
         index: u32,
     ) -> Result<Option<Update>, Error> {
         let timeout = self.scan_timeout;
-        with_timeout(
-            timeout,
-            self.full_scan_to_index_inner(wollet, index),
-            || Error::ScanTimeout(timeout),
-        )
+        let state = state.scan_state();
+        with_timeout(timeout, self.full_scan_to_index_inner(state, index), || {
+            Error::ScanTimeout(timeout)
+        })
         .await
     }
 
-    async fn full_scan_to_index_inner(
-        &mut self,
-        wollet: &Wollet,
+    async fn full_scan_to_index_inner<S: WolletState>(
+        &self,
+        state: &S,
         index: u32,
     ) -> Result<Option<Update>, Error> {
-        if wollet.utxo_only() != self.utxo_only {
+        if state.utxo_only() != self.utxo_only {
             return Err(Error::UtxoOnlyIncompatible);
         }
-        let descriptor = wollet.wollet_descriptor();
-        let cache = &wollet.cache;
+        let descriptor = state.descriptor();
 
         let Data {
             txid_height,
@@ -446,19 +487,16 @@ impl EsploraClient {
             tip,
             unspent,
         } = if self.waterfalls {
-            match self
-                .get_history_waterfalls(&descriptor, wollet, index)
-                .await
-            {
+            match self.get_history_waterfalls(&descriptor, state, index).await {
                 Ok(d) => d,
                 Err(Error::UsingWaterfallsWithElip151) => {
-                    self.get_history(&descriptor, cache, index, wollet.last_unused())
+                    self.get_history(&descriptor, state, index, state.last_unused())
                         .await?
                 }
                 Err(e) => return Err(e),
             }
         } else {
-            self.get_history(&descriptor, cache, index, wollet.last_unused())
+            self.get_history(&descriptor, state, index, state.last_unused())
                 .await?
         };
 
@@ -470,7 +508,7 @@ impl EsploraClient {
 
         let history_txs_id: HashSet<Txid> = txid_height.keys().cloned().collect();
         let new_txs = self
-            .download_txs(&history_txs_id, &scripts, cache, &descriptor)
+            .download_txs(&history_txs_id, &scripts, state, &descriptor)
             .await?;
 
         let history_txs_heights_plus_tip: HashSet<Height> = txid_height
@@ -483,25 +521,25 @@ impl EsploraClient {
                 &history_txs_heights_plus_tip,
                 &height_blockhash,
                 &height_timestamp,
-                cache,
+                state,
             )
             .await?;
 
-        let cache_last_unused_external = cache.last_unused_external.load(atomic::Ordering::Relaxed);
-        let cache_last_unused_internal = cache.last_unused_internal.load(atomic::Ordering::Relaxed);
+        let cache_last_unused_external = state.last_unused()[Chain::External];
+        let cache_last_unused_internal = state.last_unused()[Chain::Internal];
 
         let last_unused_changed = cache_last_unused_external != last_unused.external
             || cache_last_unused_internal != last_unused.internal;
 
         let txid_height_new: Vec<_> = txid_height
             .iter()
-            .filter(|(k, v)| match cache.tx_height(k) {
+            .filter(|(k, v)| match state.heights().get(*k) {
                 Some(e) => e != *v,
                 None => true,
             })
             .map(|(k, v)| (*k, *v))
             .collect();
-        let txid_height_delete: Vec<_> = cache
+        let txid_height_delete: Vec<_> = state
             .heights()
             .keys()
             .filter(|k| !txid_height.contains_key(*k))
@@ -514,12 +552,12 @@ impl EsploraClient {
             || last_unused_changed
             || !scripts.is_empty()
             || !timestamps.is_empty()
-            || cache.tip != (tip.height, tip.block_hash());
+            || state.tip() != (tip.height, tip.block_hash());
 
         if changed {
             log::debug!("something changed: !new_txs.txs.is_empty():{} !txid_height_new.is_empty():{} !txid_height_delete.is_empty():{} last_unused_changed:{} !scripts.is_empty():{} !timestamps.is_empty():{}", !new_txs.txs.is_empty(), !txid_height_new.is_empty(), !txid_height_delete.is_empty(), last_unused_changed, !scripts.is_empty(), !timestamps.is_empty() );
 
-            let wollet_status = wollet.status();
+            let wollet_status = state.wollet_status();
 
             let scripts_with_blinding_pubkey: Vec<(_, _, _, _)> = scripts
                 .iter()
@@ -547,10 +585,10 @@ impl EsploraClient {
     }
 
     /// Async version of [`crate::blocking::BlockchainBackend::get_history()`]
-    async fn get_history(
-        &mut self,
+    async fn get_history<S: WolletState>(
+        &self,
         descriptor: &WolletDescriptor,
-        cache: &Cache,
+        state: &S,
         index: u32,
         last_unused: LastUnused,
     ) -> Result<Data, Error> {
@@ -561,7 +599,7 @@ impl EsploraClient {
             let chain: Chain = (&descriptor).try_into().unwrap_or(Chain::External);
             let index = index.max(last_unused[chain]);
             loop {
-                let batch = cache.get_script_batch(batch_count, &descriptor, chain)?;
+                let batch = state.get_script_batch(batch_count, chain)?;
 
                 let s: Vec<_> = batch.value.iter().map(|e| &e.0).collect();
                 let result: Vec<Vec<History>> = self.get_scripts_history(&s).await?;
@@ -619,39 +657,55 @@ impl EsploraClient {
     }
 
     /// Returns the waterfall server recipient key using a cached value or by asking the server its key
-    pub(crate) async fn waterfalls_server_recipient(&mut self) -> Result<Recipient, Error> {
-        match self.waterfalls_server_recipient.as_ref() {
-            Some(r) => Ok(r.clone()),
-            None => {
-                let url = format!("{}/v1/server_recipient", self.base_url);
-                let response = self.get_with_retry(&url).await?;
-                let status = response.status().as_u16();
-                let body = self.read_text(response).await?;
-                if status != 200 {
-                    return Err(Error::Generic(body));
-                }
-                let rec = Recipient::from_str(&body).map_err(|_| Error::CannotParseRecipientKey)?;
-                self.waterfalls_server_recipient = Some(rec.clone());
-                Ok(rec)
-            }
+    pub(crate) async fn waterfalls_server_recipient(&self) -> Result<Recipient, Error> {
+        if let Some(r) = self
+            .waterfalls_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .server_recipient
+            .as_ref()
+        {
+            return Ok(r.clone());
         }
+        let url = format!("{}/v1/server_recipient", self.base_url);
+        let response = self.get_with_retry(&url).await?;
+        let status = response.status().as_u16();
+        let body = self.read_text(response).await?;
+        if status != 200 {
+            return Err(Error::Generic(body));
+        }
+        let rec = Recipient::from_str(&body).map_err(|_| Error::CannotParseRecipientKey)?;
+        self.waterfalls_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .server_recipient = Some(rec.clone());
+        Ok(rec)
     }
 
     /// Returns a descriptor, potentially encrypted if encryption is enabled.
     ///
     /// Uses cached encrypted descriptors when available to enable HTTP caching.
-    async fn get_or_encrypt_descriptor(&mut self, base_desc: &str) -> Result<String, Error> {
+    async fn get_or_encrypt_descriptor(&self, base_desc: &str) -> Result<String, Error> {
         if self.waterfalls_avoid_encryption {
             return Ok(base_desc.to_string());
         }
 
-        if let Some(encrypted_descriptor) = self.waterfalls_encrypted_descriptors.get(base_desc) {
+        if let Some(encrypted_descriptor) = self
+            .waterfalls_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .encrypted_descriptors
+            .get(base_desc)
+        {
             return Ok(encrypted_descriptor.clone());
         }
 
         let recipient = self.waterfalls_server_recipient().await?;
         let encrypted_descriptor = encrypt(base_desc, recipient)?;
-        self.waterfalls_encrypted_descriptors
+        self.waterfalls_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .encrypted_descriptors
             .insert(base_desc.to_string(), encrypted_descriptor.clone());
         Ok(encrypted_descriptor)
     }
@@ -670,7 +724,7 @@ impl EsploraClient {
         note = "use WaterfallsClient::waterfalls_descriptor instead"
     )]
     pub async fn waterfalls_descriptor(
-        &mut self,
+        &self,
         descriptor: &WolletDescriptor,
     ) -> Result<String, Error> {
         if !self.waterfalls {
@@ -693,9 +747,9 @@ impl EsploraClient {
     /// Fetch the history of the descriptor, including the follow-up pages of addresses with
     /// many transactions.
     pub(crate) async fn get_history_waterfalls<S: WolletState>(
-        &mut self,
+        &self,
         descriptor: &WolletDescriptor,
-        cache: &S,
+        state: &S,
         to_index: u32,
     ) -> Result<Data, Error> {
         let descriptor_url = format!("{}/v2/waterfalls", self.base_url);
@@ -743,9 +797,13 @@ impl EsploraClient {
             if status != StatusCode::OK {
                 if status == StatusCode::UNPROCESSABLE_ENTITY && retry_count < MAX_RETRIES {
                     // This can be caused by a change in server recipient.
-                    // Clear the recipeient and descriptor cache and force a retry
-                    self.waterfalls_encrypted_descriptors.clear();
-                    self.waterfalls_server_recipient = None;
+                    // Clear the recipient and descriptor cache and force a retry
+                    let mut cache = self
+                        .waterfalls_cache
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    cache.encrypted_descriptors.clear();
+                    cache.server_recipient = None;
                     retry_count += 1;
                     continue;
                 }
@@ -777,7 +835,7 @@ impl EsploraClient {
                 for (i, script_history) in chain_history.iter().enumerate() {
                     let child =
                         ChildNumber::from(page * WATERFALLS_MAX_ADDRESSES as u32 + i as u32);
-                    let (script, blinding_pubkey, cached) = cache.get_or_derive(chain, child)?;
+                    let (script, blinding_pubkey, cached) = state.get_or_derive(chain, child)?;
                     if !cached {
                         data.scripts
                             .insert(script.clone(), (chain, child, blinding_pubkey));
@@ -860,7 +918,7 @@ impl EsploraClient {
     /// Returns `Error::WaterfallsUnimplemented` if this client was not configured with waterfalls support.
     /// Returns `Error::UsingWaterfallsWithElip151` if the descriptor uses ELIP151 blinding.
     pub async fn last_used_index(
-        &mut self,
+        &self,
         descriptor: &WolletDescriptor,
     ) -> Result<LastUsedIndexResponse, Error> {
         #[allow(deprecated)]
@@ -899,21 +957,24 @@ impl EsploraClient {
         note = "use WaterfallsClient::set_waterfalls_server_recipient instead"
     )]
     pub fn set_waterfalls_server_recipient(&mut self, recipient: Recipient) {
-        self.waterfalls_server_recipient = Some(recipient);
+        self.waterfalls_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .server_recipient = Some(recipient);
     }
 
-    async fn download_txs(
+    async fn download_txs<S: WolletState>(
         &self,
         history_txs_id: &HashSet<Txid>,
         scripts: &HashMap<Script, (Chain, ChildNumber, Option<BlindingPublicKey>)>,
-        cache: &Cache,
+        state: &S,
         descriptor: &WolletDescriptor,
     ) -> Result<DownloadTxResult, Error> {
         let mut txs = vec![];
         let mut unblinds = vec![];
 
-        let txs_in_db = cache.all_txids();
-        let txs_to_download: Vec<Txid> = history_txs_id.difference(txs_in_db).cloned().collect();
+        let txs_in_db = state.txs();
+        let txs_to_download: Vec<Txid> = history_txs_id.difference(&txs_in_db).cloned().collect();
 
         let mut stream = iter(txs_to_download.iter().cloned())
             .map(|txid| async move {
@@ -927,7 +988,7 @@ impl EsploraClient {
                 Ok((txid, tx)) => {
                     for (i, output) in tx.output.iter().enumerate() {
                         // could be the searched script it's not yet in the cache, because created in the current run, thus it's searched also in the `scripts`
-                        if cache.paths.contains_key(&output.script_pubkey)
+                        if state.paths().contains_key(&output.script_pubkey)
                             || scripts.contains_key(&output.script_pubkey)
                         {
                             let vout = i as u32;
@@ -949,15 +1010,15 @@ impl EsploraClient {
         Ok(DownloadTxResult { txs, unblinds })
     }
 
-    async fn download_headers(
+    async fn download_headers<S: WolletState>(
         &self,
         history_txs_heights_plus_tip: &HashSet<Height>,
         height_blockhash: &HashMap<Height, BlockHash>,
         height_timestamp: &HashMap<Height, Timestamp>,
-        cache: &Cache,
+        state: &S,
     ) -> Result<Vec<(Height, Timestamp)>, Error> {
         let mut result = vec![];
-        let heights_in_db: HashSet<Height> = cache.timestamps.keys().cloned().collect();
+        let heights_in_db: HashSet<Height> = state.timestamps().keys().cloned().collect();
         let heights_in_response: HashSet<Height> = height_timestamp.keys().cloned().collect();
         let heights_in_both: HashSet<Height> =
             heights_in_db.union(&heights_in_response).cloned().collect();
@@ -1000,37 +1061,48 @@ impl EsploraClient {
         self.requests.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    const MAX_HTTP_RETRIES: u32 = 6;
-
     async fn get_with_retry(&self, url: &str) -> Result<Response, Error> {
-        self.get_with_retry_inner(url, true).await
+        self.send_with_retry(url, None, true, true).await
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     async fn get_with_retry_no_timeout(&self, url: &str) -> Result<Response, Error> {
-        self.get_with_retry_inner(url, false).await
+        self.send_with_retry(url, None, false, true).await
     }
 
-    async fn get_with_retry_inner(
+    async fn post_with_retry(&self, url: &str, body: &str) -> Result<Response, Error> {
+        self.send_with_retry(url, Some(body), true, false).await
+    }
+
+    async fn send_with_retry(
         &self,
         url: &str,
+        post_body: Option<&str>,
         apply_timeout: bool,
+        allow_422: bool,
     ) -> Result<Response, Error> {
-        let mut num_attempts = 0;
-        let mut last_status = StatusCode::default();
+        const MAX_BACKOFF_EXP: u32 = 5;
+        const MAX_RETRY_WAIT_SECS: u64 = 60;
 
-        while num_attempts < Self::MAX_HTTP_RETRIES {
+        let mut num_attempts: u32 = 0;
+        let mut refreshed_token = false;
+
+        loop {
             self.requests
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let builder = self.client.get(url);
+            let builder = match post_body {
+                Some(body) => self.client.post(url).body(body.to_owned()),
+                None => self.client.get(url),
+            };
             let builder = match (apply_timeout, self.timeout) {
                 (true, Some(timeout)) => builder.timeout(timeout),
                 _ => builder,
             };
-            let builder = self.authorize(builder).await?;
+            let (builder, used_token) = self.authorize(builder).await?;
             let response = builder.send().await?;
 
-            let level = if response.status() == 200 {
+            let status = response.status();
+            let level = if status == 200 {
                 log::Level::Trace
             } else {
                 log::Level::Info
@@ -1039,50 +1111,75 @@ impl EsploraClient {
                 level,
                 "{} status_code:{} - body bytes:{:?}",
                 &url,
-                response.status(),
+                status,
                 response.content_length(),
             );
 
             // 429 Too many requests
             // 503 Service Temporarily Unavailable
-            if response.status() == 429 || response.status() == 503 {
-                let secs = 1 << num_attempts;
+            if status == 429 || status == 503 {
+                if num_attempts + 1 >= self.max_attempts {
+                    if status == 429 {
+                        return Err(Error::RateLimited);
+                    }
+                    return Err(error_for_status(url, response).await);
+                }
 
-                log::debug!("{url:?} waiting {secs}");
+                let retry_after_secs = response
+                    .headers()
+                    .get(reqwest::header::RETRY_AFTER)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.trim().parse::<u64>().ok())
+                    .map(|s| s.min(MAX_RETRY_WAIT_SECS));
 
-                async_sleep(secs * 1000).await?;
-            } else if response.status() == 401 {
-                // 401 Unauthorized, the token is expired, so we need to refresh it
-                let mut cached_token = self.token.lock().await;
-                *cached_token = None;
-            } else if response.status() != 422 && !response.status().is_success() {
+                // Release the connection before backing off: holding the response
+                // open during the sleep keeps its socket busy for nothing.
+                drop(response);
+
+                let wait_secs =
+                    retry_after_secs.unwrap_or_else(|| 1u64 << num_attempts.min(MAX_BACKOFF_EXP));
+                let wait_ms = if wait_secs == 0 {
+                    0
+                } else {
+                    let jitter_ms = rand::random::<u64>() % 250;
+                    wait_secs.saturating_mul(1000).saturating_add(jitter_ms)
+                };
+
+                log::debug!("{url:?} waiting {wait_ms}ms");
+
+                async_sleep(wait_ms).await?;
+                num_attempts += 1;
+            } else if status == 401 {
+                if matches!(self.token_provider, TokenProvider::Blockstream { .. })
+                    && !refreshed_token
+                {
+                    // 401 Unauthorized, the token is expired, so refresh it once without
+                    // consuming the 429/503 attempt budget. Only clear the cached token if
+                    // it is still the one this request used: a concurrent 401 may have
+                    // already refreshed it, and clearing the fresh token would force an
+                    // unnecessary re-fetch.
+                    let mut cached_token = self.token.lock().await;
+                    if cached_token.as_ref() == used_token.as_ref() {
+                        *cached_token = None;
+                    }
+                    refreshed_token = true;
+                } else {
+                    return Err(Error::AuthenticationRequired);
+                }
+            } else if !(status.is_success() || allow_422 && status == 422) {
                 // Surface the server's status and message instead of letting
                 // callers misparse an error body (e.g. a JSON `{"error": ...}`)
                 // as the expected success payload.
                 //
-                // 422 Unprocessable Entity is passed through untouched: the
+                // 422 Unprocessable Entity is passed through untouched on GETs: the
                 // Waterfalls history path (`get_history_waterfalls`) treats it
                 // as a signal that the server recipient rotated and recovers by
-                // clearing its caches and retrying. Erroring here would make
-                // that recovery unreachable.
+                // clearing its caches and retrying.
                 return Err(error_for_status(url, response).await);
             } else {
                 return Ok(response);
             }
-
-            num_attempts += 1;
-            last_status = response.status();
         }
-
-        log::warn!("{url:?} tried {num_attempts} times, failing");
-        // Surface the authenticated-backend denial as a common variant. 401 (token invalid or
-        // expired and not refreshable) and 429 (rate limited) reach here only after the retry
-        // loop is exhausted; anything else keeps the generic "too many retries" message.
-        Err(match last_status.as_u16() {
-            401 => Error::AuthenticationRequired,
-            429 => Error::RateLimited,
-            _ => Error::Generic(format!("Too many retries, last status: {last_status}")),
-        })
     }
 
     /// Read a response body, failing as soon as it exceeds the configured size.
@@ -1100,70 +1197,6 @@ impl EsploraClient {
     async fn read_text(&self, response: Response) -> Result<String, Error> {
         String::from_utf8(self.read_body(response).await?)
             .map_err(|e| Error::Generic(format!("invalid response UTF-8: {e}")))
-    }
-
-    async fn post_with_retry(&self, url: &str, body: &str) -> Result<Response, Error> {
-        let mut num_attempts = 0;
-        let mut last_status = StatusCode::default();
-
-        while num_attempts < Self::MAX_HTTP_RETRIES {
-            self.requests
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let builder = self.client.post(url).body(body.to_owned());
-            let builder = match self.timeout {
-                Some(timeout) => builder.timeout(timeout),
-                None => builder,
-            };
-            let builder = self.authorize(builder).await?;
-            let response = builder.send().await?;
-
-            let level = if response.status() == 200 {
-                log::Level::Trace
-            } else {
-                log::Level::Info
-            };
-            log::log!(
-                level,
-                "{} status_code:{} - body bytes:{:?}",
-                &url,
-                response.status(),
-                response.content_length(),
-            );
-
-            // 429 Too many requests
-            // 503 Service Temporarily Unavailable
-            if response.status() == 429 || response.status() == 503 {
-                let secs = 1 << num_attempts;
-
-                log::debug!("{url:?} waiting {secs}");
-
-                async_sleep(secs * 1000).await?;
-            } else if response.status() == 401 {
-                // 401 Unauthorized, the token is expired, so we need to refresh it
-                let mut cached_token = self.token.lock().await;
-                *cached_token = None;
-            } else if !response.status().is_success() {
-                // Surface the server's status and message instead of letting
-                // callers misparse an error body (e.g. a JSON `{"error": ...}`)
-                // as the expected success payload.
-                return Err(error_for_status(url, response).await);
-            } else {
-                return Ok(response);
-            }
-
-            num_attempts += 1;
-            last_status = response.status();
-        }
-
-        log::warn!("{url:?} tried {num_attempts} times, failing");
-        // Surface the authenticated-backend denial as a common variant. 401 (token invalid or
-        // expired and not refreshable) and 429 (rate limited) reach here only after the retry
-        // loop is exhausted; anything else keeps the generic "too many retries" message.
-        Err(match last_status.as_u16() {
-            401 => Error::AuthenticationRequired,
-            429 => Error::RateLimited,
-            _ => Error::Generic(format!("Too many retries, last status: {last_status}")),
-        })
     }
 
     /// Returns true if the wallet has any tx using the first gap_limit addresses (default 20)
@@ -1189,12 +1222,21 @@ impl EsploraClient {
         Ok(has_any_tx)
     }
 
-    async fn authorize(&self, builder: RequestBuilder) -> Result<RequestBuilder, Error> {
+    /// Set the `Authorization` header on `builder`, fetching the OAuth token if needed.
+    ///
+    /// Returns the builder together with the token used, `None` when no
+    /// `TokenProvider::Blockstream` token was involved: `send_with_retry` needs it
+    /// to compare-and-clear the cached token after a `401`.
+    async fn authorize(
+        &self,
+        builder: RequestBuilder,
+    ) -> Result<(RequestBuilder, Option<String>), Error> {
         Ok(match &self.token_provider {
-            TokenProvider::None => builder,
-            TokenProvider::Static(token) => {
-                builder.header("Authorization", format!("Bearer {token}"))
-            }
+            TokenProvider::None => (builder, None),
+            TokenProvider::Static(token) => (
+                builder.header("Authorization", format!("Bearer {token}")),
+                None,
+            ),
             TokenProvider::Blockstream {
                 url,
                 client_id,
@@ -1202,13 +1244,19 @@ impl EsploraClient {
             } => {
                 let mut cached_token = self.token.lock().await;
                 match cached_token.as_mut() {
-                    Some(token) => builder.header("Authorization", format!("Bearer {token}")),
+                    Some(token) => (
+                        builder.header("Authorization", format!("Bearer {token}")),
+                        Some(token.clone()),
+                    ),
                     None => {
                         log::debug!("fetching authentication token");
                         let token =
                             fetch_oauth_token(&self.client, url, client_id, client_secret).await?;
                         *cached_token = Some(token.clone());
-                        builder.header("Authorization", format!("Bearer {token}"))
+                        (
+                            builder.header("Authorization", format!("Bearer {token}")),
+                            Some(token),
+                        )
                     }
                 }
             }
@@ -1251,16 +1299,16 @@ impl EsploraClientBuilder {
             broadcast_url: format!("{}/tx", self.base_url),
             waterfalls: self.waterfalls,
             utxo_only: self.utxo_only,
-            waterfalls_server_recipient: None,
+            waterfalls_cache: Arc::new(std::sync::Mutex::new(WaterfallsCache::default())),
             waterfalls_avoid_encryption: false,
             network: self.network,
             concurrency: self.concurrency.unwrap_or(1),
             requests: Arc::new(AtomicUsize::new(0)),
-            waterfalls_encrypted_descriptors: HashMap::new(),
             token_provider: self.token_provider,
             timeout,
             max_response_size: self.max_response_size,
             scan_timeout: self.scan_timeout,
+            max_attempts: self.max_attempts,
             #[cfg(not(target_arch = "wasm32"))]
             token: Arc::new(tokio::sync::Mutex::new(None)),
             #[cfg(target_arch = "wasm32")]
@@ -1389,18 +1437,33 @@ fn encrypt(plaintext: &str, recipient: Recipient) -> Result<String, Error> {
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::HashMap, str::FromStr, time::Duration};
+    use std::{
+        collections::HashMap,
+        io::{Read, Write},
+        net::TcpListener,
+        str::FromStr,
+        thread,
+        time::{Duration, Instant},
+    };
 
     use crate::{
         asyncr::{EsploraClientBuilder, WaterfallsClientBuilder},
         clients::{asyncr::async_sleep, oauth::fetch_oauth_token, Data, History, TokenProvider},
-        Network, WolletBuilder, WolletDescriptor,
+        Error, Network, WolletBuilder, WolletDescriptor,
     };
 
     use super::{merge_waterfalls_history, waterfalls_outpoint, EsploraClient};
     use base64::Engine;
-    use elements::{encode::Decodable, BlockHash};
-    use std::io::Read;
+    use elements::{
+        encode::{Decodable, Encodable},
+        hash_types::TxMerkleNode,
+        hex::DisplayHex,
+        BlockExtData, BlockHash, BlockHeader, Transaction,
+    };
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
     use tokio::time::sleep;
 
     async fn get_block(base_url: &str, hash: BlockHash) -> elements::Block {
@@ -1552,7 +1615,7 @@ mod tests {
             )
         };
         let is_waterfalls = esplora_url.contains("waterfalls");
-        let mut client = EsploraClient::new(network, esplora_url);
+        let client = EsploraClient::new(network, esplora_url);
         let header = client.tip().await.unwrap();
         assert!(header.height > 100);
 
@@ -1626,20 +1689,53 @@ mod tests {
         assert!(client.get_with_retry(&base).await.is_err());
     }
 
-    /// Regression test: `get_with_retry` must not loop forever on repeated 401s.
+    /// Regression test: `get_with_retry` must not loop on repeated 401s (and fails immediately
+    /// without retrying when no refreshable token provider is configured).
     #[tokio::test]
-    async fn get_with_retry_401_exhausts_retries() {
-        // defined locally in `get_with_retry``
-        const MAX_RETRIES: usize = 6;
-
+    async fn get_with_retry_401_not_retried() {
         let base = lwk_test_util::serve_http_response("401 Unauthorized", "text/plain", "", false);
         let client = EsploraClient::new(Network::Liquid, &base);
-        assert!(client.get_with_retry(&base).await.is_err());
+        assert!(matches!(
+            client.get_with_retry(&base).await,
+            Err(Error::AuthenticationRequired)
+        ));
 
-        assert_eq!(
-            client.requests.load(std::sync::atomic::Ordering::Relaxed),
-            MAX_RETRIES
+        assert_eq!(client.requests(), 1);
+    }
+
+    /// The cached OAuth token must never appear in the client `Debug` output.
+    #[tokio::test]
+    async fn debug_does_not_leak_cached_token() {
+        let sentinel = "sentinel-oauth-token";
+        let client = EsploraClient::new(Network::Liquid, "http://example.com");
+        *client.token.lock().await = Some(sentinel.to_string());
+        let debug = format!("{client:?}");
+        assert!(!debug.contains(sentinel), "{debug}");
+    }
+
+    /// The default builder makes exactly 6 attempts against a server that keeps
+    /// answering 503; `Retry-After: 0` keeps the test free of real backoff waits.
+    #[tokio::test]
+    async fn get_with_retry_default_attempts_pinned() {
+        let responses = vec![
+            (
+                "503 Service Unavailable",
+                vec![("Retry-After", "0")],
+                "down",
+            );
+            6
+        ];
+        let (base, reqs) = serve_http_sequence(responses);
+        let client = EsploraClientBuilder::new(&base, Network::Liquid)
+            .build()
+            .unwrap();
+        let err = client.tip().await.unwrap_err();
+        assert!(
+            matches!(&err, Error::EsploraHttpError { status: 503, .. }),
+            "{err:?}"
         );
+        assert_eq!(reqs.load(Ordering::Relaxed), 6);
+        assert_eq!(client.requests(), 6);
     }
 
     #[ignore = "requires internet connection and env vars"]
@@ -1658,7 +1754,7 @@ mod tests {
         .await
         .unwrap();
 
-        let mut client = EsploraClientBuilder::new(
+        let client = EsploraClientBuilder::new(
             "https://enterprise.staging.blockstream.info/liquid/api",
             Network::Liquid,
         )
@@ -1669,7 +1765,7 @@ mod tests {
         let tip = client.tip().await.unwrap();
         assert!(tip.height > 100);
 
-        let mut client = EsploraClientBuilder::new(
+        let client = EsploraClientBuilder::new(
             "https://enterprise.staging.blockstream.info/liquid/api",
             Network::Liquid,
         )
@@ -1717,7 +1813,7 @@ mod tests {
                 format!("https://enterprise{env}blockstream.info/liquid/api")
             };
             #[allow(deprecated)]
-            let mut client = EsploraClientBuilder::new(&base_url, Network::Liquid)
+            let client = EsploraClientBuilder::new(&base_url, Network::Liquid)
                 .token_provider(TokenProvider::Blockstream {
                     url: staging_login.to_string(),
                     client_id: client_id.clone(),
@@ -1755,7 +1851,7 @@ mod tests {
         let client_secret = std::env::var("CLIENT_SECRET").unwrap();
         let staging_login = "https://login.staging.blockstream.com/realms/blockstream-public/protocol/openid-connect/token";
 
-        let mut client = EsploraClientBuilder::new(
+        let client = EsploraClientBuilder::new(
             "https://enterprise.staging.blockstream.info/liquid/api",
             Network::Liquid,
         )
@@ -1774,5 +1870,368 @@ mod tests {
             assert!(tip.height > 100);
             sleep(Duration::from_secs(60)).await;
         }
+    }
+
+    /// Start a tiny esplora-like server that knows a single tip block and an
+    /// empty history for every address, returning its base URL.
+    fn serve_esplora_tip(tip_height: u32, tip_hash: &BlockHash, tip_header_hex: &str) -> String {
+        let tip_hash = tip_hash.to_string();
+        let tip_header_hex = tip_header_hex.to_string();
+        let tip_hash_path = "/blocks/tip/hash";
+        let block_height_path = format!("/block-height/{tip_height}");
+        let block_header_path = format!("/block/{tip_hash}/header");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        thread::spawn(move || loop {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0u8; 4096];
+            let _ = stream.read(&mut request);
+            let request = String::from_utf8_lossy(&request);
+            let path = request
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .split_whitespace()
+                .nth(1)
+                .unwrap_or_default();
+            let body = if path == tip_hash_path || path == block_height_path {
+                tip_hash.clone()
+            } else if path == block_header_path {
+                tip_header_hex.to_string()
+            } else if path.starts_with("/address/") {
+                "[]".to_string()
+            } else {
+                String::new()
+            };
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes());
+        });
+        format!("http://{addr}")
+    }
+
+    type HttpSequenceResponse = (
+        &'static str,
+        Vec<(&'static str, &'static str)>,
+        &'static str,
+    );
+
+    /// Start a tiny HTTP server that serves a sequence of `(status, headers, body)` responses.
+    fn serve_http_sequence(responses: Vec<HttpSequenceResponse>) -> (String, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let requests = Arc::new(AtomicUsize::new(0));
+        let thread_requests = Arc::clone(&requests);
+        thread::spawn(move || {
+            for (status, headers, body) in responses {
+                let (mut stream, _) = listener.accept().unwrap();
+                thread_requests.fetch_add(1, Ordering::Relaxed);
+                let mut req = [0u8; 4096];
+                let _ = stream.read(&mut req);
+                let mut header_lines = String::new();
+                for (k, v) in headers {
+                    header_lines.push_str(&format!("{k}: {v}\r\n"));
+                }
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n{header_lines}Connection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+        (format!("http://{addr}"), requests)
+    }
+
+    /// A request the server keeps answering 429 must fail with `Error::RateLimited`
+    /// and 503 must fail with `Error::EsploraHttpError { status: 503, .. }`, without
+    /// waiting after the last attempt. `Retry-After` and decoupled 401 refresh are
+    /// also exercised through the public API.
+    #[tokio::test]
+    async fn retry_and_auth_denials_surface_expected_errors() {
+        let base_429 = lwk_test_util::serve_http_response(
+            "429 Too Many Requests",
+            "text/plain",
+            "slow down",
+            false,
+        );
+        let client = EsploraClientBuilder::new(&base_429, Network::Liquid)
+            .max_attempts(2)
+            .build()
+            .unwrap();
+        let start = Instant::now();
+        let err = client.tip().await.unwrap_err();
+        assert!(matches!(err, Error::RateLimited), "{err:?}");
+        assert_eq!(client.requests(), 2);
+        // Only the ~1s wait between the two attempts, none after the last one.
+        assert!(
+            start.elapsed() < Duration::from_secs(3),
+            "{:?}",
+            start.elapsed()
+        );
+
+        // The POST path used by broadcast() behaves the same, and `max_attempts(0)` clamps to 1.
+        let client = EsploraClientBuilder::new(&base_429, Network::Liquid)
+            .max_attempts(0)
+            .build()
+            .unwrap();
+        let dummy_tx = Transaction {
+            version: 2,
+            lock_time: elements::LockTime::ZERO,
+            input: vec![],
+            output: vec![],
+        };
+        let err = client.broadcast(&dummy_tx).await.unwrap_err();
+        assert!(matches!(err, Error::RateLimited), "{err:?}");
+        assert_eq!(client.requests(), 1);
+
+        // 503 surfaces as `Error::EsploraHttpError` carrying status and body.
+        let base_503 = lwk_test_util::serve_http_response(
+            "503 Service Unavailable",
+            "text/plain",
+            "overloaded",
+            false,
+        );
+        let client = EsploraClientBuilder::new(&base_503, Network::Liquid)
+            .max_attempts(2)
+            .build()
+            .unwrap();
+        let start = Instant::now();
+        let err = client.tip().await.unwrap_err();
+        assert!(
+            matches!(&err, Error::EsploraHttpError { status: 503, body, .. }
+                if body.as_deref() == Some("overloaded")),
+            "{err:?}"
+        );
+        assert_eq!(client.requests(), 2);
+        assert!(
+            start.elapsed() < Duration::from_secs(3),
+            "{:?}",
+            start.elapsed()
+        );
+
+        // `Retry-After: 0` retries immediately instead of sleeping 1s.
+        let (base_retry_after, reqs) = serve_http_sequence(vec![
+            (
+                "429 Too Many Requests",
+                vec![("Retry-After", "0")],
+                "wait 0",
+            ),
+            ("429 Too Many Requests", vec![], "still limited"),
+        ]);
+        let client = EsploraClientBuilder::new(&base_retry_after, Network::Liquid)
+            .max_attempts(2)
+            .build()
+            .unwrap();
+        let start = Instant::now();
+        let err = client.tip().await.unwrap_err();
+        assert!(matches!(err, Error::RateLimited), "{err:?}");
+        assert_eq!(reqs.load(Ordering::Relaxed), 2);
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "{:?}",
+            start.elapsed()
+        );
+
+        // 401 with Static token fails immediately after 1 attempt.
+        let base_401 = lwk_test_util::serve_http_response(
+            "401 Unauthorized",
+            "text/plain",
+            "bad token",
+            false,
+        );
+        let client = EsploraClientBuilder::new(&base_401, Network::Liquid)
+            .token_provider(TokenProvider::Static("bad".to_string()))
+            .build()
+            .unwrap();
+        let err = client.tip().await.unwrap_err();
+        assert!(matches!(err, Error::AuthenticationRequired), "{err:?}");
+        assert_eq!(client.requests(), 1);
+
+        // 401 with Blockstream OAuth refreshes once even when `max_attempts(1)`.
+        let (oauth_url, _) = serve_http_sequence(vec![
+            ("200 OK", vec![], r#"{"access_token":"tok1"}"#),
+            ("200 OK", vec![], r#"{"access_token":"tok2"}"#),
+        ]);
+        let tip_hash = BlockHash::from_byte_array([7; 32]).to_string();
+        let tip_hash_static: &'static str = Box::leak(tip_hash.clone().into_boxed_str());
+        let tip_header = BlockHeader {
+            version: 0,
+            prev_blockhash: BlockHash::from_byte_array([1; 32]),
+            merkle_root: TxMerkleNode::from_byte_array([2; 32]),
+            time: 1234,
+            height: 7,
+            ext: BlockExtData::default(),
+        };
+        let mut header_bytes = vec![];
+        tip_header.consensus_encode(&mut header_bytes).unwrap();
+        let header_hex_static: &'static str =
+            Box::leak(header_bytes.to_lower_hex_string().into_boxed_str());
+        let (esplora_401, esplora_reqs) = serve_http_sequence(vec![
+            ("401 Unauthorized", vec![], "expired"),
+            ("200 OK", vec![], tip_hash_static),
+            ("200 OK", vec![], header_hex_static),
+        ]);
+        let client = EsploraClientBuilder::new(&esplora_401, Network::Liquid)
+            .max_attempts(1)
+            .token_provider(TokenProvider::Blockstream {
+                url: oauth_url,
+                client_id: "id".to_string(),
+                client_secret: "secret".to_string(),
+            })
+            .build()
+            .unwrap();
+        let tip = client.tip().await.unwrap();
+        assert_eq!(tip.height, 7);
+        assert_eq!(esplora_reqs.load(Ordering::Relaxed), 3);
+    }
+
+    /// A scan from the `Wollet::state()` snapshot must return the same update
+    /// as a scan of the wallet itself, and `&self` allows concurrent `tip()` on
+    /// the same client.
+    #[tokio::test]
+    async fn scan_from_snapshot_matches_scan_of_wallet() {
+        let tip_height = 42;
+        let tip_hash = BlockHash::from_byte_array([3; 32]);
+        let tip_header = BlockHeader {
+            version: 0,
+            prev_blockhash: BlockHash::from_byte_array([1; 32]),
+            merkle_root: TxMerkleNode::from_byte_array([2; 32]),
+            time: 1234,
+            height: tip_height,
+            ext: BlockExtData::default(),
+        };
+        let mut header_bytes = vec![];
+        tip_header.consensus_encode(&mut header_bytes).unwrap();
+        let base = serve_esplora_tip(tip_height, &tip_hash, &header_bytes.to_lower_hex_string());
+
+        let descriptor: WolletDescriptor = lwk_test_util::TEST_DESCRIPTOR.parse().unwrap();
+        let wollet = WolletBuilder::new(Network::Liquid, descriptor.clone())
+            .build()
+            .unwrap();
+        let client = EsploraClientBuilder::new(&base, Network::Liquid)
+            .build()
+            .unwrap();
+
+        let (scan_res, tip_res) = tokio::join!(client.full_scan_to_index(&wollet, 0), client.tip());
+        let mut from_wallet = scan_res.unwrap().unwrap();
+        assert_eq!(tip_res.unwrap(), tip_header);
+
+        let mut from_snapshot = client
+            .full_scan_to_index(&wollet.state(), 0)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut from_full_scan = client.full_scan(&wollet.state()).await.unwrap().unwrap();
+        // `scripts_with_blinding_pubkey` is collected iterating a `HashMap`, so
+        // its order differs between two scans: sort to compare ignoring order.
+        for update in [&mut from_wallet, &mut from_snapshot, &mut from_full_scan] {
+            update.scripts_with_blinding_pubkey.sort();
+        }
+        assert_eq!(from_wallet, from_snapshot);
+        assert_eq!(from_wallet.tip, tip_header);
+        assert_eq!(from_full_scan, from_wallet);
+
+        // Once applied, the wallet is up to date and both a scan of the wallet
+        // and one of its snapshot report no changes. For the snapshot this only
+        // holds because it carries the timestamps: otherwise the tip header
+        // would be downloaded again and an update returned.
+        let mut synced = WolletBuilder::new(Network::Liquid, descriptor)
+            .build()
+            .unwrap();
+        synced.apply_update(from_wallet).unwrap();
+        assert!(
+            client
+                .full_scan_to_index(&synced, 0)
+                .await
+                .unwrap()
+                .is_none(),
+            "wallet is up to date, no update expected"
+        );
+        assert!(
+            client
+                .full_scan_to_index(&synced.state(), 0)
+                .await
+                .unwrap()
+                .is_none(),
+            "snapshot is up to date, no update expected"
+        );
+
+        // Compile-time-only check (the async block is never polled): `WaterfallsClient::full_scan`
+        // accepts `&self` and a `&WolletState` snapshot.
+        let wf_client = WaterfallsClientBuilder::new(&base, Network::Liquid)
+            .build()
+            .unwrap();
+        drop(async { wf_client.full_scan(&synced.state()).await });
+    }
+
+    /// A scan still accepts the shapes deref coercion allowed when the
+    /// parameter was `&Wollet` (`&Arc<Wollet>`, `&Box<Wollet>`, a lock guard,
+    /// `&&Wollet`, and pointers to a snapshot), and forwarding through the
+    /// wrapper leaves the wallet's inherent methods untouched (`guard.tip()`
+    /// stays the inherent `Tip`).
+    #[tokio::test]
+    async fn scan_accepts_pointers_references_and_guards() {
+        let tip_height = 42;
+        let tip_hash = BlockHash::from_byte_array([3; 32]);
+        let tip_header = BlockHeader {
+            version: 0,
+            prev_blockhash: BlockHash::from_byte_array([1; 32]),
+            merkle_root: TxMerkleNode::from_byte_array([2; 32]),
+            time: 1234,
+            height: tip_height,
+            ext: BlockExtData::default(),
+        };
+        let mut header_bytes = vec![];
+        tip_header.consensus_encode(&mut header_bytes).unwrap();
+        let base = serve_esplora_tip(tip_height, &tip_hash, &header_bytes.to_lower_hex_string());
+
+        let descriptor: WolletDescriptor = lwk_test_util::TEST_DESCRIPTOR.parse().unwrap();
+        let client = EsploraClientBuilder::new(&base, Network::Liquid)
+            .build()
+            .unwrap();
+        let wollet = || {
+            WolletBuilder::new(Network::Liquid, descriptor.clone())
+                .build()
+                .unwrap()
+        };
+
+        let base_wollet = wollet();
+        let mut expected = client.full_scan(&base_wollet).await.unwrap().unwrap();
+        expected.scripts_with_blinding_pubkey.sort();
+
+        fn assert_send<T: Send>(_: &T) {}
+
+        let arc = Arc::new(wollet());
+        let fut = client.full_scan(&arc);
+        assert_send(&fut);
+        let mut from_arc = fut.await.unwrap().unwrap();
+        from_arc.scripts_with_blinding_pubkey.sort();
+        assert_eq!(from_arc, expected);
+
+        let boxed = Box::new(wollet());
+        let mut from_box = client.full_scan(&boxed).await.unwrap().unwrap();
+        from_box.scripts_with_blinding_pubkey.sort();
+        assert_eq!(from_box, expected);
+
+        let mutex = std::sync::Mutex::new(wollet());
+        let guard = mutex.lock().unwrap();
+        let mut from_guard = client.full_scan(&guard).await.unwrap().unwrap();
+        from_guard.scripts_with_blinding_pubkey.sort();
+        assert_eq!(from_guard, expected);
+        // Resolves to `Wollet`'s inherent `tip() -> Tip`, not `WolletState::tip()`'s tuple.
+        let _tip: crate::Tip = guard.tip();
+
+        let wallet = wollet();
+        let wallet_ref = &wallet;
+        let mut from_ref = client.full_scan(&wallet_ref).await.unwrap().unwrap();
+        from_ref.scripts_with_blinding_pubkey.sort();
+        assert_eq!(from_ref, expected);
+
+        let snapshot = Arc::new(wallet.state());
+        let mut from_snapshot_arc = client.full_scan(&snapshot).await.unwrap().unwrap();
+        from_snapshot_arc.scripts_with_blinding_pubkey.sort();
+        assert_eq!(from_snapshot_arc, expected);
     }
 }

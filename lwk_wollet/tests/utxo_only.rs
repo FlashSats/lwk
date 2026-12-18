@@ -252,14 +252,14 @@ async fn test_esplora_waterfalls_balance_comparison(
     let network = Network::TestnetLiquid;
 
     let mut wollet = WolletBuilder::new(network, desc.clone()).build()?;
-    let mut client = WaterfallsClientBuilder::new(esplora_url, network)
+    let client = WaterfallsClientBuilder::new(esplora_url, network)
         .concurrency(4)
         .build()?;
 
     let mut wollet_utxo_only = WolletBuilder::new(network, desc.clone())
         .utxo_only(true)
         .build()?;
-    let mut client_utxo_only = WaterfallsClientBuilder::new(esplora_url, network)
+    let client_utxo_only = WaterfallsClientBuilder::new(esplora_url, network)
         .utxo_only(true)
         .concurrency(4)
         .build()?;
@@ -452,13 +452,13 @@ async fn test_incompatible_utxo_only_async() {
         .build()
         .unwrap();
 
-    let mut client_esplora = EsploraClientBuilder::new(esplora_url, network)
+    let client_esplora = EsploraClientBuilder::new(esplora_url, network)
         .build()
         .unwrap();
-    let mut client_waterfalls = WaterfallsClientBuilder::new(waterfalls_url, network)
+    let client_waterfalls = WaterfallsClientBuilder::new(waterfalls_url, network)
         .build()
         .unwrap();
-    let mut client_waterfalls_uo = WaterfallsClientBuilder::new(waterfalls_url, network)
+    let client_waterfalls_uo = WaterfallsClientBuilder::new(waterfalls_url, network)
         .utxo_only(true)
         .build()
         .unwrap();

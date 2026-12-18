@@ -58,6 +58,9 @@ const DEFAULT_MAX_RESPONSE_SIZE: usize = 64 * 1024 * 1024;
 #[cfg(feature = "esplora")]
 const DEFAULT_SCAN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 
+#[cfg(feature = "esplora")]
+const DEFAULT_MAX_ATTEMPTS: u32 = 6;
+
 /// A builder for the [`crate::clients::asyncr::EsploraClient`] or [`crate::clients::blocking::EsploraClient`]
 #[cfg(feature = "esplora")]
 #[derive(Debug, Clone)]
@@ -72,6 +75,7 @@ pub struct EsploraClientBuilder {
     token_provider: TokenProvider,
     max_response_size: usize,
     scan_timeout: std::time::Duration,
+    max_attempts: u32,
     #[cfg(not(target_arch = "wasm32"))]
     proxy: Option<String>,
 }
@@ -135,6 +139,7 @@ impl EsploraClientBuilder {
             token_provider: TokenProvider::None,
             max_response_size: DEFAULT_MAX_RESPONSE_SIZE,
             scan_timeout: DEFAULT_SCAN_TIMEOUT,
+            max_attempts: DEFAULT_MAX_ATTEMPTS,
             #[cfg(not(target_arch = "wasm32"))]
             proxy: None,
         }
@@ -219,6 +224,24 @@ impl EsploraClientBuilder {
     /// Increase it for wallets with a very large history.
     pub fn scan_timeout(mut self, scan_timeout: std::time::Duration) -> Self {
         self.scan_timeout = scan_timeout;
+        self
+    }
+
+    /// Set the maximum number of attempts for a request the server answers with `429 Too Many
+    /// Requests` or `503 Service Unavailable`. Default is 6.
+    ///
+    /// Between attempts the client waits with capped exponential backoff (up to 32s, plus jitter)
+    /// or honors an integer `Retry-After` header (capped at 60s). If the attempts are exhausted,
+    /// `429` fails with [`crate::Error::RateLimited`] and `503` fails with
+    /// [`crate::Error::EsploraHttpError`]. With fewer attempts it fails sooner so the caller can
+    /// apply its own backoff.
+    ///
+    /// OAuth `401 Unauthorized` token refresh is handled separately with one refresh attempt when
+    /// using [`TokenProvider::Blockstream`].
+    ///
+    /// It can't be less than 1, if 0 is passed 1 will be used.
+    pub fn max_attempts(mut self, max_attempts: u32) -> Self {
+        self.max_attempts = max_attempts.max(1); // 0 would make no request at all
         self
     }
 
@@ -309,6 +332,15 @@ impl WaterfallsClientBuilder {
     /// See [`EsploraClientBuilder::scan_timeout`].
     pub fn scan_timeout(mut self, scan_timeout: std::time::Duration) -> Self {
         self.inner.scan_timeout = scan_timeout;
+        self
+    }
+
+    /// Set the maximum number of attempts of a request the server answers with a status worth
+    /// retrying. Default is 6.
+    ///
+    /// See [`EsploraClientBuilder::max_attempts`].
+    pub fn max_attempts(mut self, max_attempts: u32) -> Self {
+        self.inner.max_attempts = max_attempts.max(1);
         self
     }
 

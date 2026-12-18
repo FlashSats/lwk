@@ -18,7 +18,7 @@ async fn test_esplora_authenticated() {
     let network = Network::default_regtest();
 
     // without a token the gateway rejects the call
-    let mut client = clients::asyncr::EsploraClientBuilder::new(&gateway_url, network)
+    let client = clients::asyncr::EsploraClientBuilder::new(&gateway_url, network)
         .build()
         .unwrap();
     assert!(client.tip().await.is_err());
@@ -33,7 +33,7 @@ async fn test_esplora_authenticated() {
     let client_secret = AUTH_CLIENT_SECRET;
 
     // ANCHOR: authenticated_esplora_client
-    let mut client = clients::asyncr::EsploraClientBuilder::new(base_url, network)
+    let client = clients::asyncr::EsploraClientBuilder::new(base_url, network)
         .token_provider(clients::TokenProvider::Blockstream {
             url: login_url.to_string(),
             client_id: client_id.to_string(),
@@ -288,7 +288,7 @@ async fn test_esplora_token_expiry_authenticated() {
     let gateway_url = env.esplora_url();
     let network = Network::default_regtest();
 
-    let mut client = clients::asyncr::EsploraClientBuilder::new(&gateway_url, network)
+    let client = clients::asyncr::EsploraClientBuilder::new(&gateway_url, network)
         .token_provider(clients::TokenProvider::Blockstream {
             url: env.oidc_token_url(),
             client_id: AUTH_SHORT_CLIENT_ID.to_string(),
@@ -304,7 +304,7 @@ async fn test_esplora_token_expiry_authenticated() {
     // (lua-resty-openidc) validates `exp` with a 120s default leeway, so the denial
     // arrives ~125s after the mint, not after 5s.
     let static_token = env.fetch_oidc_token_for(AUTH_SHORT_CLIENT_ID, AUTH_SHORT_CLIENT_SECRET);
-    let mut denied_client = clients::asyncr::EsploraClientBuilder::new(&gateway_url, network)
+    let denied_client = clients::asyncr::EsploraClientBuilder::new(&gateway_url, network)
         .token_provider(clients::TokenProvider::Static(static_token))
         .build()
         .unwrap();

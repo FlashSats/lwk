@@ -1076,7 +1076,7 @@ async fn test_esplora_address_history_paging() {
     );
 
     // concurrency(4) also exercises the ordered concurrent address walk.
-    let mut client = clients::asyncr::EsploraClientBuilder::new(&url, network)
+    let client = clients::asyncr::EsploraClientBuilder::new(&url, network)
         .concurrency(4)
         .build()
         .unwrap();
@@ -1107,7 +1107,7 @@ async fn test_esplora_requests_counter() {
     let env = TestEnvBuilder::from_env().with_esplora().build();
     let esplora_url = env.esplora_url();
 
-    let mut client = clients::asyncr::EsploraClient::new(Network::default_regtest(), &esplora_url);
+    let client = clients::asyncr::EsploraClient::new(Network::default_regtest(), &esplora_url);
 
     // Initially, no requests should have been made
     assert_eq!(client.requests(), 0);
@@ -1171,7 +1171,7 @@ async fn test_esplora_waterfalls_last_used_index() {
     let desc = "ct(slip77(2411e278affa5c47010eab6d313c1ec66628ec0dd03b6fc98d1a05a0618719e6),elwpkh([a8874235/84'/1776'/0']xpub6DLHCiTPg67KE9ksCjNVpVHTRDHzhCSmoBTKzp2K4FxLQwQvvdNzuqxhK2f9gFVCN6Dori7j2JMLeDoB4VqswG7Et9tjqauAvbDmzF8NEPH/<0;1>/*))#upsg7h8m";
     let desc = WolletDescriptor::from_str(desc).unwrap();
 
-    let mut client = clients::asyncr::WaterfallsClientBuilder::new(url, Network::Liquid)
+    let client = clients::asyncr::WaterfallsClientBuilder::new(url, Network::Liquid)
         .build()
         .unwrap();
 
@@ -1278,7 +1278,7 @@ async fn test_esplora_wasm_waterfalls_desc(desc: &str, url: &str) -> usize {
         let start = Instant::now();
         let mut wollet = WolletBuilder::new(network, desc.clone()).build().unwrap();
         #[allow(deprecated)]
-        let mut client = clients::asyncr::EsploraClientBuilder::new(url, network)
+        let client = clients::asyncr::EsploraClientBuilder::new(url, network)
             .waterfalls(waterfalls)
             .concurrency(4)
             .build()
@@ -2566,7 +2566,7 @@ async fn test_non_standard_gap_limit_esplora() {
     let env = TestEnvBuilder::from_env().with_esplora().build();
     let url = env.esplora_url();
     let network = Network::default_regtest();
-    let mut client = clients::asyncr::EsploraClient::new(network, &url);
+    let client = clients::asyncr::EsploraClient::new(network, &url);
     let signer = generate_signer();
     let view_key = generate_view_key();
     let desc = format!("ct({},elwpkh({}/*))", view_key, signer.xpub());
