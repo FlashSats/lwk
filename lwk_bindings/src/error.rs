@@ -48,6 +48,15 @@ pub enum LwkError {
         status: u16,
         body: Option<String>,
     },
+
+    #[error("authentication required")]
+    AuthenticationRequired,
+
+    #[error("insufficient credits")]
+    InsufficientCredits,
+
+    #[error("rate limited")]
+    RateLimited,
 }
 
 impl From<lwk_wollet::Error> for LwkError {
@@ -59,6 +68,9 @@ impl From<lwk_wollet::Error> for LwkError {
             lwk_wollet::Error::Amp2HttpError { url, status, body } => {
                 LwkError::Amp2HttpError { url, status, body }
             }
+            lwk_wollet::Error::AuthenticationRequired => LwkError::AuthenticationRequired,
+            lwk_wollet::Error::InsufficientCredits => LwkError::InsufficientCredits,
+            lwk_wollet::Error::RateLimited => LwkError::RateLimited,
             other => LwkError::Generic {
                 msg: format!("{other:?}"),
             },

@@ -4,22 +4,42 @@ use std::time::Duration;
 
 use lwk_wollet::clients::blocking::{self, BlockchainBackend};
 
+#[cfg(feature = "esplora_async")]
+use lwk_wollet::clients::asyncr;
+
+#[cfg(feature = "esplora_async")]
+use crate::async_runtime::run_on_tokio;
 use crate::{BlockHeader, LwkError, Network, Transaction, Txid, Update, Wollet, WolletDescriptor};
 
 /// A blockchain backend implementation based on the
 /// [esplora HTTP API](https://github.com/blockstream/esplora/blob/master/API.md)
 /// But can also use the [waterfalls](https://github.com/RCasatta/waterfalls) endpoint to
 /// speed up the scan if supported by the server.
-#[derive(uniffi::Object, Debug)]
+#[derive(uniffi::Object)]
 pub struct EsploraClient {
     pub(crate) inner: Mutex<blocking::EsploraClient>,
 }
 
+// The inner client holds the cached OAuth token of an authenticated backend, so
+// `Debug` is manual and prints no fields instead of a derived one that would
+// print them (credentials must never leak into logs or error output).
+impl std::fmt::Debug for EsploraClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EsploraClient").finish_non_exhaustive()
+    }
+}
+
 /// A blockchain backend implementation based on the
 /// [Waterfalls HTTP API](https://github.com/RCasatta/waterfalls).
-#[derive(uniffi::Object, Debug)]
+#[derive(uniffi::Object)]
 pub struct WaterfallsClient {
     pub(crate) inner: Mutex<blocking::WaterfallsClient>,
+}
+
+impl std::fmt::Debug for WaterfallsClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WaterfallsClient").finish_non_exhaustive()
+    }
 }
 
 /// A blocking Waterfalls descriptor subscription stream.
@@ -206,6 +226,18 @@ pub struct EsploraClientBuilder {
     /// which `.onion` urls require; with `socks5://` it is resolved locally first.
     #[uniffi(default = None)]
     proxy: Option<String>,
+    /// Maximum number of attempts for a request the server answers with `429 Too Many Requests`
+    /// or `503 Service Unavailable`, default is 6.
+    ///
+    /// Between attempts the client waits with capped exponential backoff (up to 32s, plus jitter)
+    /// or honors an integer `Retry-After` header (capped at 60s). With fewer attempts a rate
+    /// limited or unavailable request fails sooner (`LwkError.RateLimited` for `429`,
+    /// `LwkError.EsploraHttpError` for `503`), so the caller can apply its own backoff.
+    ///
+    /// OAuth `401 Unauthorized` token refresh is handled separately with one refresh attempt when
+    /// using `TokenProvider.Blockstream`.
+    #[uniffi(default = None)]
+    max_attempts: Option<u32>,
 }
 
 /// A builder for the `WaterfallsClient`
@@ -236,11 +268,23 @@ pub struct WaterfallsClientBuilder {
     /// which `.onion` urls require; with `socks5://` it is resolved locally first.
     #[uniffi(default = None)]
     proxy: Option<String>,
+    /// Maximum number of attempts for a request the server answers with `429 Too Many Requests`
+    /// or `503 Service Unavailable`, default is 6.
+    ///
+    /// Between attempts the client waits with capped exponential backoff (up to 32s, plus jitter)
+    /// or honors an integer `Retry-After` header (capped at 60s). With fewer attempts a rate
+    /// limited or unavailable request fails sooner (`LwkError.RateLimited` for `429`,
+    /// `LwkError.EsploraHttpError` for `503`), so the caller can apply its own backoff.
+    ///
+    /// OAuth `401 Unauthorized` token refresh is handled separately with one refresh attempt when
+    /// using `TokenProvider.Blockstream`.
+    #[uniffi(default = None)]
+    max_attempts: Option<u32>,
 }
 
-impl From<EsploraClientBuilder> for lwk_wollet::clients::EsploraClientBuilder {
+impl From<&EsploraClientBuilder> for lwk_wollet::clients::EsploraClientBuilder {
     #[allow(deprecated)]
-    fn from(builder: EsploraClientBuilder) -> Self {
+    fn from(builder: &EsploraClientBuilder) -> Self {
         let mut result = lwk_wollet::clients::EsploraClientBuilder::new(
             &builder.base_url,
             (builder.network.as_ref()).into(),
@@ -257,10 +301,10 @@ impl From<EsploraClientBuilder> for lwk_wollet::clients::EsploraClientBuilder {
         if builder.utxo_only {
             result = result.utxo_only(true);
         }
-        if let Some(headers) = builder.headers {
+        if let Some(headers) = builder.headers.clone() {
             result = result.headers(headers);
         }
-        if let Some(token_provider) = builder.token_provider {
+        if let Some(token_provider) = builder.token_provider.clone() {
             result = result.token_provider(token_provider.into());
         }
         if let Some(scan_timeout) = builder.scan_timeout {
@@ -270,15 +314,24 @@ impl From<EsploraClientBuilder> for lwk_wollet::clients::EsploraClientBuilder {
             result =
                 result.max_response_size(usize::try_from(max_response_size).unwrap_or(usize::MAX));
         }
-        if let Some(proxy) = builder.proxy {
+        if let Some(proxy) = builder.proxy.clone() {
             result = result.proxy(&proxy);
+        }
+        if let Some(max_attempts) = builder.max_attempts {
+            result = result.max_attempts(max_attempts);
         }
         result
     }
 }
 
-impl From<WaterfallsClientBuilder> for lwk_wollet::clients::WaterfallsClientBuilder {
-    fn from(builder: WaterfallsClientBuilder) -> Self {
+impl From<EsploraClientBuilder> for lwk_wollet::clients::EsploraClientBuilder {
+    fn from(builder: EsploraClientBuilder) -> Self {
+        Self::from(&builder)
+    }
+}
+
+impl From<&WaterfallsClientBuilder> for lwk_wollet::clients::WaterfallsClientBuilder {
+    fn from(builder: &WaterfallsClientBuilder) -> Self {
         let mut result = lwk_wollet::clients::WaterfallsClientBuilder::new(
             &builder.base_url,
             (builder.network.as_ref()).into(),
@@ -292,10 +345,10 @@ impl From<WaterfallsClientBuilder> for lwk_wollet::clients::WaterfallsClientBuil
         if builder.utxo_only {
             result = result.utxo_only(true);
         }
-        if let Some(headers) = builder.headers {
+        if let Some(headers) = builder.headers.clone() {
             result = result.headers(headers);
         }
-        if let Some(token_provider) = builder.token_provider {
+        if let Some(token_provider) = builder.token_provider.clone() {
             result = result.token_provider(token_provider.into());
         }
         if let Some(scan_timeout) = builder.scan_timeout {
@@ -305,11 +358,102 @@ impl From<WaterfallsClientBuilder> for lwk_wollet::clients::WaterfallsClientBuil
             result =
                 result.max_response_size(usize::try_from(max_response_size).unwrap_or(usize::MAX));
         }
-        if let Some(proxy) = builder.proxy {
+        if let Some(proxy) = builder.proxy.clone() {
             result = result.proxy(&proxy);
+        }
+        if let Some(max_attempts) = builder.max_attempts {
+            result = result.max_attempts(max_attempts);
         }
         result
     }
+}
+
+impl From<WaterfallsClientBuilder> for lwk_wollet::clients::WaterfallsClientBuilder {
+    fn from(builder: WaterfallsClientBuilder) -> Self {
+        Self::from(&builder)
+    }
+}
+
+/// A blockchain backend implementation based on the
+/// [esplora HTTP API](https://github.com/blockstream/esplora/blob/master/API.md), whose methods
+/// don't block the calling thread.
+///
+/// The methods of `EsploraClient` wait for the answer of the server on the calling thread, which
+/// on mobile is often the UI thread. The methods of this client run on a background runtime
+/// (`suspend fun` in Kotlin, `async` in Swift, coroutines in Python, `Task` in C#), so they
+/// never block the calling thread.
+///
+/// It can also use the [waterfalls](https://github.com/RCasatta/waterfalls) endpoint to speed up
+/// the scan if supported by the server.
+///
+/// It is created with the same `EsploraClientBuilder` of `EsploraClient`, so `proxy`, `headers`,
+/// `token_provider` and the other options work in the same way.
+///
+/// While a scan is running the wallet is not locked (`balance()`, `address()`, etc. keep
+/// answering), and `tip()`, `broadcast()`, and `has_txs()` on the same client run concurrently
+/// without waiting for the scan.
+#[cfg(feature = "esplora_async")]
+#[derive(uniffi::Object)]
+pub struct AsyncEsploraClient {
+    pub(crate) inner: asyncr::EsploraClient,
+}
+
+// The inner client holds the cached OAuth token of an authenticated backend, so
+// `Debug` is manual and prints no fields instead of a derived one that would
+// print them (credentials must never leak into logs or error output).
+#[cfg(feature = "esplora_async")]
+impl std::fmt::Debug for AsyncEsploraClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AsyncEsploraClient").finish_non_exhaustive()
+    }
+}
+
+/// A blockchain backend implementation based on the
+/// [Waterfalls HTTP API](https://github.com/RCasatta/waterfalls), whose methods don't block the
+/// calling thread.
+///
+/// The methods of `WaterfallsClient` wait for the answer of the server on the calling thread,
+/// which on mobile is often the UI thread. The methods of this client run on a background
+/// runtime (`suspend fun` in Kotlin, `async` in Swift, coroutines in Python, `Task` in C#), so
+/// they never block the calling thread.
+///
+/// Compared to `AsyncEsploraClient`, scans use the Waterfalls descriptor endpoint when the
+/// server supports it, so they complete in far fewer roundtrips.
+///
+/// It is created with the same `WaterfallsClientBuilder` of `WaterfallsClient`, so `proxy`,
+/// `headers`, `token_provider` and the other options work in the same way.
+///
+/// While a scan is running the wallet is not locked (`balance()`, `address()`, etc. keep
+/// answering), and `tip()`, `broadcast()`, and `has_txs()` on the same client run concurrently
+/// without waiting for the scan.
+#[cfg(feature = "esplora_async")]
+#[derive(uniffi::Object)]
+pub struct AsyncWaterfallsClient {
+    pub(crate) inner: asyncr::WaterfallsClient,
+}
+
+#[cfg(feature = "esplora_async")]
+impl std::fmt::Debug for AsyncWaterfallsClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AsyncWaterfallsClient")
+            .finish_non_exhaustive()
+    }
+}
+
+/// An async Waterfalls descriptor subscription stream.
+#[cfg(feature = "esplora_async")]
+#[derive(uniffi::Object)]
+pub struct AsyncWaterfallsSubscription {
+    inner: Arc<tokio::sync::Mutex<Option<asyncr::WaterfallsSubscription>>>,
+    closed: tokio::sync::watch::Sender<bool>,
+}
+
+/// An async Waterfalls descriptor subscription that reopens after disconnects.
+#[cfg(feature = "esplora_async")]
+#[derive(uniffi::Object)]
+pub struct AsyncWaterfallsReconnectingSubscription {
+    inner: Arc<tokio::sync::Mutex<Option<asyncr::WaterfallsReconnectingSubscription>>>,
+    closed: tokio::sync::watch::Sender<bool>,
 }
 
 #[uniffi::export]
@@ -339,8 +483,7 @@ impl EsploraClient {
     /// Construct an Esplora Client from an `EsploraClientBuilder`
     #[uniffi::constructor]
     pub fn from_builder(builder: EsploraClientBuilder) -> Result<Arc<Self>, LwkError> {
-        let builder = lwk_wollet::clients::EsploraClientBuilder::from(builder);
-        let client = builder.build_blocking()?;
+        let client = lwk_wollet::clients::EsploraClientBuilder::from(&builder).build_blocking()?;
         Ok(Arc::new(Self {
             inner: Mutex::new(client),
         }))
@@ -403,6 +546,342 @@ impl EsploraClient {
         gap_limit: Option<u32>,
     ) -> Result<bool, LwkError> {
         Ok(self.inner.lock()?.has_txs(descriptor.as_ref(), gap_limit)?)
+    }
+}
+
+#[cfg(feature = "esplora_async")]
+#[uniffi::export(async_runtime = "tokio")]
+impl AsyncEsploraClient {
+    /// Construct an `AsyncEsploraClient` for the Esplora server with the given url
+    #[uniffi::constructor]
+    pub fn from_url(url: &str, network: &Network) -> Result<Self, LwkError> {
+        let client = lwk_wollet::clients::EsploraClientBuilder::new(url, network.into()).build()?;
+        Ok(Self { inner: client })
+    }
+
+    /// Construct an `AsyncEsploraClient` from an `EsploraClientBuilder`
+    #[uniffi::constructor]
+    pub fn from_builder(builder: &EsploraClientBuilder) -> Result<Self, LwkError> {
+        let client = lwk_wollet::clients::EsploraClientBuilder::from(builder).build()?;
+        Ok(Self { inner: client })
+    }
+
+    /// Broadcast a transaction to the network so that a miner can include it in a block.
+    pub async fn broadcast(&self, tx: &Transaction) -> Result<Arc<Txid>, LwkError> {
+        let client = self.inner.clone();
+        let tx: lwk_wollet::elements::Transaction = tx.as_ref().clone();
+        run_on_tokio(async move { Ok(Arc::new(client.broadcast(&tx).await?.into())) }).await
+    }
+
+    /// Scan the blockchain for the scripts generated by a watch-only wallet
+    ///
+    /// This method scans both external and internal address chains, stopping after finding
+    /// 20 consecutive unused addresses (the gap limit) as recommended by
+    /// [BIP44](https://github.com/bitcoin/bips/blob/master/bip-0044.mediawiki#address-gap-limit).
+    ///
+    /// Returns `Some(Update)` if any changes were found during scanning, or `None` if no changes
+    /// were detected.
+    ///
+    /// To scan beyond the gap limit use `full_scan_to_index()` instead.
+    pub async fn full_scan(&self, wollet: &Wollet) -> Result<Option<Arc<Update>>, LwkError> {
+        self.full_scan_to_index(wollet, 0).await
+    }
+
+    /// Scan the blockchain for the scripts generated by a watch-only wallet up to a specified
+    /// derivation index
+    ///
+    /// While `full_scan()` stops after finding 20 consecutive unused addresses (the gap limit),
+    /// this method will scan at least up to the given derivation index. This is useful to prevent
+    /// missing funds in cases where outputs exist beyond the gap limit.
+    ///
+    /// Will scan both external and internal address chains up to the given index for maximum safety,
+    /// even though internal addresses may not need such deep scanning.
+    ///
+    /// If transactions are found beyond the gap limit during this scan, subsequent calls to
+    /// `full_scan()` will automatically scan up to the highest used index, preventing any
+    /// previously-found transactions from being missed.
+    ///
+    /// While the scan is running the wallet is not locked: a snapshot of it is taken on the
+    /// background runtime right before the scan, so its other methods can be called in the meantime.
+    ///
+    /// Applying the returned update can fail with `UpdateOnDifferentStatus` if the wallet
+    /// changed since the snapshot was taken.
+    pub async fn full_scan_to_index(
+        &self,
+        wollet: &Wollet,
+        index: u32,
+    ) -> Result<Option<Arc<Update>>, LwkError> {
+        let client = self.inner.clone();
+        let wollet = wollet.inner_arc();
+        run_on_tokio(async move {
+            let state = wollet.lock()?.state();
+            let update: Option<lwk_wollet::Update> =
+                client.full_scan_to_index(&state, index).await?;
+            Ok(update.map(Into::into).map(Arc::new))
+        })
+        .await
+    }
+
+    /// Return the current tip of the blockchain, the header of the latest block.
+    ///
+    /// Like `broadcast()` and `has_txs()`, it is not delayed by a scan running on the same client.
+    pub async fn tip(&self) -> Result<Arc<BlockHeader>, LwkError> {
+        let client = self.inner.clone();
+        run_on_tokio(async move {
+            let tip = client.tip().await?;
+            Ok(Arc::new(tip.into()))
+        })
+        .await
+    }
+
+    /// Returns true if the wallet has any tx using the first gap_limit addresses (default 20)
+    ///
+    /// Note: if the descriptor does not have a wildcard, gap limit is ignored.
+    pub async fn has_txs(
+        &self,
+        descriptor: &WolletDescriptor,
+        gap_limit: Option<u32>,
+    ) -> Result<bool, LwkError> {
+        let client = self.inner.clone();
+        let descriptor: lwk_wollet::WolletDescriptor = descriptor.as_ref().clone();
+        run_on_tokio(async move { Ok(client.has_txs(&descriptor, gap_limit).await?) }).await
+    }
+}
+
+#[cfg(feature = "esplora_async")]
+#[uniffi::export(async_runtime = "tokio")]
+impl AsyncWaterfallsClient {
+    /// Construct an `AsyncWaterfallsClient` for the Waterfalls server with the given url
+    #[uniffi::constructor]
+    pub fn from_url(url: &str, network: &Network) -> Result<Self, LwkError> {
+        let client =
+            lwk_wollet::clients::WaterfallsClientBuilder::new(url, network.into()).build()?;
+        Ok(Self { inner: client })
+    }
+
+    /// Construct an `AsyncWaterfallsClient` from a `WaterfallsClientBuilder`
+    #[uniffi::constructor]
+    pub fn from_builder(builder: &WaterfallsClientBuilder) -> Result<Self, LwkError> {
+        let client = lwk_wollet::clients::WaterfallsClientBuilder::from(builder).build()?;
+        Ok(Self { inner: client })
+    }
+
+    /// Broadcast a transaction to the network so that a miner can include it in a block.
+    pub async fn broadcast(&self, tx: &Transaction) -> Result<Arc<Txid>, LwkError> {
+        let client = self.inner.clone();
+        let tx: lwk_wollet::elements::Transaction = tx.as_ref().clone();
+        run_on_tokio(async move { Ok(Arc::new(client.broadcast(&tx).await?.into())) }).await
+    }
+
+    /// Scan the blockchain for the scripts generated by a watch-only wallet
+    pub async fn full_scan(&self, wollet: &Wollet) -> Result<Option<Arc<Update>>, LwkError> {
+        self.full_scan_to_index(wollet, 0).await
+    }
+
+    /// Scan the blockchain for the scripts generated by a watch-only wallet up to a specified
+    /// derivation index
+    ///
+    /// Applying the returned update can fail with `UpdateOnDifferentStatus` if the wallet
+    /// changed since the snapshot taken at the start of the scan.
+    pub async fn full_scan_to_index(
+        &self,
+        wollet: &Wollet,
+        index: u32,
+    ) -> Result<Option<Arc<Update>>, LwkError> {
+        let client = self.inner.clone();
+        let wollet = wollet.inner_arc();
+        run_on_tokio(async move {
+            let state = wollet.lock()?.state();
+            let update: Option<lwk_wollet::Update> =
+                client.full_scan_to_index(&state, index).await?;
+            Ok(update.map(Into::into).map(Arc::new))
+        })
+        .await
+    }
+
+    /// Return the current tip of the blockchain, the header of the latest block.
+    pub async fn tip(&self) -> Result<Arc<BlockHeader>, LwkError> {
+        let client = self.inner.clone();
+        run_on_tokio(async move {
+            let tip = client.tip().await?;
+            Ok(Arc::new(tip.into()))
+        })
+        .await
+    }
+
+    /// Returns true if the wallet has any tx using the first gap_limit addresses (default 20)
+    ///
+    /// Note: if the descriptor does not have a wildcard, gap limit is ignored.
+    pub async fn has_txs(
+        &self,
+        descriptor: &WolletDescriptor,
+        gap_limit: Option<u32>,
+    ) -> Result<bool, LwkError> {
+        let client = self.inner.clone();
+        let descriptor: lwk_wollet::WolletDescriptor = descriptor.as_ref().clone();
+        run_on_tokio(async move { Ok(client.has_txs(&descriptor, gap_limit).await?) }).await
+    }
+
+    /// Subscribe to Waterfalls descriptor updates.
+    ///
+    /// Subscription events are hints. `tip` events only indicate a new chain tip;
+    /// `mempool`, `block`, and `reorg` indicate wallet invalidation hints.
+    pub async fn subscribe(
+        &self,
+        descriptor: &WolletDescriptor,
+    ) -> Result<Arc<AsyncWaterfallsSubscription>, LwkError> {
+        let client = self.inner.clone();
+        let descriptor: lwk_wollet::WolletDescriptor = descriptor.as_ref().clone();
+        let subscription =
+            run_on_tokio(async move { Ok(client.subscribe(&descriptor).await?) }).await?;
+        let (closed, _) = tokio::sync::watch::channel(false);
+        Ok(Arc::new(AsyncWaterfallsSubscription {
+            inner: Arc::new(tokio::sync::Mutex::new(Some(subscription))),
+            closed,
+        }))
+    }
+
+    /// Subscribe to Waterfalls descriptor updates and reopen after disconnects.
+    ///
+    /// The stream reports server events and `Disconnected`/`Reconnected` status
+    /// updates. Scan the wallet after `Reconnected` because events may have been
+    /// missed. Reconnect failures are returned by `next_update()`.
+    pub async fn subscribe_reconnecting(
+        &self,
+        descriptor: &WolletDescriptor,
+    ) -> Result<Arc<AsyncWaterfallsReconnectingSubscription>, LwkError> {
+        let client = self.inner.clone();
+        let descriptor: lwk_wollet::WolletDescriptor = descriptor.as_ref().clone();
+        let subscription =
+            run_on_tokio(async move { Ok(client.subscribe_reconnecting(&descriptor).await?) })
+                .await?;
+        let (closed, _) = tokio::sync::watch::channel(false);
+        Ok(Arc::new(AsyncWaterfallsReconnectingSubscription {
+            inner: Arc::new(tokio::sync::Mutex::new(Some(subscription))),
+            closed,
+        }))
+    }
+}
+
+#[cfg(feature = "esplora_async")]
+#[uniffi::export(async_runtime = "tokio")]
+impl AsyncWaterfallsSubscription {
+    /// Return the next Waterfalls subscription update.
+    ///
+    /// Returns `None` when the server closes the stream or `close_subscription()` is called.
+    pub async fn next_update(&self) -> Result<Option<WaterfallsSubscriptionEvent>, LwkError> {
+        let inner = Arc::clone(&self.inner);
+        let mut closed_rx = self.closed.subscribe();
+        run_on_tokio(async move {
+            if *closed_rx.borrow() {
+                *inner.lock().await = None;
+                return Ok(None);
+            }
+            enum Step {
+                Event(
+                    Result<
+                        Option<lwk_wollet::clients::WaterfallsSubscriptionEvent>,
+                        lwk_wollet::Error,
+                    >,
+                ),
+                Closed,
+            }
+            let step = {
+                let mut guard = inner.lock().await;
+                let Some(sub) = guard.as_mut() else {
+                    return Ok(None);
+                };
+                tokio::select! {
+                    biased;
+                    _ = closed_rx.changed() => Step::Closed,
+                    res = sub.next_update() => Step::Event(res),
+                }
+            };
+            match step {
+                Step::Closed => {
+                    *inner.lock().await = None;
+                    Ok(None)
+                }
+                Step::Event(res) => {
+                    let event = res?;
+                    if event.is_none() {
+                        *inner.lock().await = None;
+                    }
+                    Ok(event.map(Into::into))
+                }
+            }
+        })
+        .await
+    }
+
+    /// Stop the subscription stream and close the underlying connection.
+    ///
+    /// Closes immediately if no `next_update()` call is in flight; otherwise it
+    /// takes effect when the in-flight call returns.
+    pub fn close_subscription(&self) {
+        let _ = self.closed.send(true);
+        // When no `next_update()` holds the lock, drop the SSE stream right away
+        // instead of waiting for the next call to observe the closed flag.
+        if let Ok(mut inner) = self.inner.try_lock() {
+            *inner = None;
+        }
+    }
+}
+
+#[cfg(feature = "esplora_async")]
+#[uniffi::export(async_runtime = "tokio")]
+impl AsyncWaterfallsReconnectingSubscription {
+    /// Return the next server event or connection status update.
+    ///
+    /// Returns `None` after `close_subscription()` is called. Reconnect failures
+    /// are returned as errors; the subscription continues retrying on subsequent calls.
+    pub async fn next_update(&self) -> Result<Option<WaterfallsSubscriptionUpdate>, LwkError> {
+        let inner = Arc::clone(&self.inner);
+        let mut closed_rx = self.closed.subscribe();
+        run_on_tokio(async move {
+            if *closed_rx.borrow() {
+                *inner.lock().await = None;
+                return Ok(None);
+            }
+            enum Step {
+                Update(
+                    Result<lwk_wollet::clients::WaterfallsSubscriptionUpdate, lwk_wollet::Error>,
+                ),
+                Closed,
+            }
+            let step = {
+                let mut guard = inner.lock().await;
+                let Some(sub) = guard.as_mut() else {
+                    return Ok(None);
+                };
+                tokio::select! {
+                    biased;
+                    _ = closed_rx.changed() => Step::Closed,
+                    res = sub.next_update() => Step::Update(res),
+                }
+            };
+            match step {
+                Step::Closed => {
+                    *inner.lock().await = None;
+                    Ok(None)
+                }
+                Step::Update(res) => Ok(Some(res?.into())),
+            }
+        })
+        .await
+    }
+
+    /// Stop the subscription stream and close the underlying connection.
+    ///
+    /// Closes immediately if no `next_update()` call is in flight; otherwise it
+    /// takes effect when the in-flight call returns.
+    pub fn close_subscription(&self) {
+        let _ = self.closed.send(true);
+        // When no `next_update()` holds the lock, drop the SSE stream right away
+        // instead of waiting for the next call to observe the closed flag.
+        if let Ok(mut inner) = self.inner.try_lock() {
+            *inner = None;
+        }
     }
 }
 
@@ -604,6 +1083,7 @@ mod tests {
             scan_timeout: None,
             max_response_size: None,
             proxy: None,
+            max_attempts: None,
         };
         assert!(EsploraClient::from_builder(builder).is_ok());
 
@@ -624,6 +1104,7 @@ mod tests {
             scan_timeout: None,
             max_response_size: None,
             proxy: None,
+            max_attempts: None,
         };
         assert!(EsploraClient::from_builder(builder).is_ok());
     }
@@ -643,6 +1124,7 @@ mod tests {
             scan_timeout: None,
             max_response_size: None,
             proxy: None,
+            max_attempts: None,
         };
         assert!(WaterfallsClient::from_builder(builder).is_ok());
     }

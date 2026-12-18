@@ -10,6 +10,8 @@ use crate::{
     ElectrumClient, EsploraClient, Invoice, LightningPayment, LwkError, Mnemonic, Network,
     WaterfallsClient,
 };
+#[cfg(feature = "esplora_async")]
+use crate::{AsyncEsploraClient, AsyncWaterfallsClient};
 use log::{Level, Metadata, Record};
 use lwk_boltz::{
     ChainSwapDataSerializable, ChainSwapStates, InvoiceDataSerializable,
@@ -302,6 +304,10 @@ pub enum AnyClient {
     Electrum(Arc<ElectrumClient>),
     Esplora(Arc<EsploraClient>),
     Waterfalls(Arc<WaterfallsClient>),
+    #[cfg(feature = "esplora_async")]
+    AsyncEsplora(Arc<AsyncEsploraClient>),
+    #[cfg(feature = "esplora_async")]
+    AsyncWaterfalls(Arc<AsyncWaterfallsClient>),
 }
 
 #[uniffi::export]
@@ -323,6 +329,22 @@ impl AnyClient {
     }
 }
 
+#[cfg(feature = "esplora_async")]
+#[uniffi::export]
+impl AnyClient {
+    /// Create a generic client backed by `AsyncEsploraClient`.
+    #[uniffi::constructor]
+    pub fn from_async_esplora(client: Arc<AsyncEsploraClient>) -> Self {
+        AnyClient::AsyncEsplora(client)
+    }
+
+    /// Create a generic client backed by `AsyncWaterfallsClient`.
+    #[uniffi::constructor]
+    pub fn from_async_waterfalls(client: Arc<AsyncWaterfallsClient>) -> Self {
+        AnyClient::AsyncWaterfalls(client)
+    }
+}
+
 #[uniffi::export]
 impl BoltzSession {
     /// Create the lightning session with default settings
@@ -335,6 +357,10 @@ impl BoltzSession {
             AnyClient::Electrum(c) => Arc::new(AnyClient::Electrum(c.clone())),
             AnyClient::Esplora(c) => Arc::new(AnyClient::Esplora(c.clone())),
             AnyClient::Waterfalls(c) => Arc::new(AnyClient::Waterfalls(c.clone())),
+            #[cfg(feature = "esplora_async")]
+            AnyClient::AsyncEsplora(c) => Arc::new(AnyClient::AsyncEsplora(c.clone())),
+            #[cfg(feature = "esplora_async")]
+            AnyClient::AsyncWaterfalls(c) => Arc::new(AnyClient::AsyncWaterfalls(c.clone())),
         };
         let builder = BoltzSessionBuilder {
             network: Arc::new(*network),
@@ -399,6 +425,22 @@ impl BoltzSession {
             AnyClient::Waterfalls(client) => {
                 let boltz_client = lwk_boltz::clients::WaterfallsClient::from_client(
                     Arc::new(client.inner.lock()?.clone_async_client()),
+                    network_value,
+                );
+                lwk_boltz::clients::AnyClient::Waterfalls(Arc::new(boltz_client))
+            }
+            #[cfg(feature = "esplora_async")]
+            AnyClient::AsyncEsplora(client) => {
+                let boltz_client = lwk_boltz::clients::EsploraClient::from_client(
+                    Arc::new(client.inner.clone_empty()),
+                    network_value,
+                );
+                lwk_boltz::clients::AnyClient::Esplora(Arc::new(boltz_client))
+            }
+            #[cfg(feature = "esplora_async")]
+            AnyClient::AsyncWaterfalls(client) => {
+                let boltz_client = lwk_boltz::clients::WaterfallsClient::from_client(
+                    Arc::new(client.inner.clone_empty()),
                     network_value,
                 );
                 lwk_boltz::clients::AnyClient::Waterfalls(Arc::new(boltz_client))

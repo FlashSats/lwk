@@ -74,6 +74,14 @@ JNA_FILENAME="jna-${JNA_VERSION}.jar"
 wget "https://repo1.maven.org/maven2/net/java/dev/jna/jna/${JNA_VERSION}/${JNA_FILENAME}"
 echo "${JNA_EXPECTED_SHA256}  ${JNA_FILENAME}" | sha256sum -c -
 
+# kotlinx-coroutines-core-jvm (required by UniFFI async Kotlin bindings)
+KOTLINX_COROUTINES_VERSION=1.7.3
+KOTLINX_COROUTINES_EXPECTED_SHA256="1ab3acc38f3e7355c4f9d1ec62107a46fa73c899f3070d055e5d4373dfe67e12"
+
+KOTLINX_COROUTINES_FILENAME="kotlinx-coroutines-core-jvm-${KOTLINX_COROUTINES_VERSION}.jar"
+wget "https://repo1.maven.org/maven2/org/jetbrains/kotlinx/kotlinx-coroutines-core-jvm/${KOTLINX_COROUTINES_VERSION}/${KOTLINX_COROUTINES_FILENAME}"
+echo "${KOTLINX_COROUTINES_EXPECTED_SHA256}  ${KOTLINX_COROUTINES_FILENAME}" | sha256sum -c -
+
 # kotlin
 KOTLIN_VERSION=1.8.20
 KOTLIN_EXPECTED_SHA256="10df74c3c6e2eafd4c7a5572352d37cbe41774996e42de627023cb4c82b50ae4"

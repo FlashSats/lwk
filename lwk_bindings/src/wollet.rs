@@ -15,7 +15,7 @@ use std::{
 /// A Watch-Only wallet, wrapper over [`lwk_wollet::Wollet`]
 #[derive(uniffi::Object)]
 pub struct Wollet {
-    inner: Mutex<lwk_wollet::Wollet>, // every exposed method must take `&self` (no &mut) so that we need to encapsulate into Mutex
+    inner: Arc<Mutex<lwk_wollet::Wollet>>, // every exposed method must take `&self` (no &mut) so that we need to encapsulate into Mutex
 }
 
 /// A builder for constructing a [`Wollet`].
@@ -34,9 +34,14 @@ impl Wollet {
         self.inner.lock()
     }
 
+    #[cfg(feature = "esplora_async")]
+    pub(crate) fn inner_arc(&self) -> Arc<Mutex<lwk_wollet::Wollet>> {
+        Arc::clone(&self.inner)
+    }
+
     fn from_inner(inner: lwk_wollet::Wollet) -> Arc<Self> {
         Arc::new(Self {
-            inner: Mutex::new(inner),
+            inner: Arc::new(Mutex::new(inner)),
         })
     }
 }

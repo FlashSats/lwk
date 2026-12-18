@@ -5,6 +5,8 @@
 
 mod amp0;
 mod amp2;
+#[cfg(feature = "esplora_async")]
+mod async_runtime;
 pub mod blockdata;
 mod chain;
 mod contract;
@@ -90,6 +92,11 @@ pub use desc::WolletDescriptor;
 pub use dpk::DescriptorPublicKey;
 pub use electrum_client::{ElectrumClient, ElectrumClientBuilder};
 pub use error::LwkError;
+#[cfg(feature = "esplora_async")]
+pub use esplora_client::{
+    AsyncEsploraClient, AsyncWaterfallsClient, AsyncWaterfallsReconnectingSubscription,
+    AsyncWaterfallsSubscription,
+};
 pub use esplora_client::{
     EsploraClient, EsploraClientBuilder, TokenProvider, WaterfallsClient, WaterfallsClientBuilder,
     WaterfallsReconnectingSubscription, WaterfallsSubscription, WaterfallsSubscriptionEvent,
