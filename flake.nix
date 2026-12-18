@@ -91,6 +91,7 @@
             (lib.hasSuffix "\.elf" path)
             || (lib.hasSuffix "\.json" path)
             || (lib.hasSuffix "\.md" path)
+            || (lib.hasSuffix "\.hex" path)
             || (lib.hasInfix "/test_data/" path)
             || (lib.hasInfix "/test/data/" path)
             || (lib.hasInfix "/tests/data/" path)
