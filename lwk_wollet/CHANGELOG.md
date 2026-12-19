@@ -7,6 +7,13 @@
 * `Wollet::issuances()` unblinds confidential (re)issuance amounts made by Elements Core with the wallet SLIP77 master blinding key.
 * Add `ElectrumClientBuilder::socks5()` to connect to the Electrum server through a SOCKS5 proxy, e.g. Tor. The host of the server is resolved by the proxy, so `.onion` urls work.
 * Add `EsploraClientBuilder::proxy()` and `WaterfallsClientBuilder::proxy()` to send the requests through a proxy, e.g. Tor with `socks5h://127.0.0.1:9050`. Not available on wasm. Enables the `socks` feature of `reqwest`.
+* `asyncr::EsploraClient::full_scan()` and `full_scan_to_index()` accept `&self` and the wallet, a `WolletState` snapshot (e.g. `Wollet::state()`), or a pointer, reference or lock guard to either (e.g. `&Arc<Wollet>`, `&MutexGuard<Wollet>`), and `asyncr::WaterfallsClient::full_scan()` and `full_scan_to_index()` accept `&self` and the same shapes, so the wallet does not need to be borrowed (nor locked) for the whole scan and scans do not block concurrent `tip()`, `broadcast()`, or `has_txs()` calls. `WolletState` gained a `timestamps()` method (used by both async and blocking `download_headers`), with a default implementation so existing implementors keep compiling.
+* `asyncr::EsploraClient::tip()` and `asyncr::WaterfallsClient::tip()` take `&self` instead of `&mut self`, so they can be called while a scan of the same client is in progress. Callers binding a client as `let mut client` only to call scans may now get an `unused_mut` warning.
+* Esplora/Waterfalls clients: a request the server keeps answering with `503` now fails with `Error::EsploraHttpError` (carrying the status) instead of a generic error; `429` continues to fail with `Error::RateLimited`. The client no longer waits after the last attempt, caps exponential backoff at 32s with jitter, honors integer `Retry-After` headers (capped at 60s), and handles OAuth `401` token refresh separately from `max_attempts`.
+* Add `EsploraClientBuilder::max_attempts()` and `WaterfallsClientBuilder::max_attempts()` to set the maximum number of attempts for `429`/`503` responses (default 6).
+* Breaking: blocking Esplora/Waterfalls scans of an unchanged wallet now return `None` instead of an update that only re-fetches the tip header: block headers already in the wallet state are skipped via timestamps.
+* `WaterfallsClient::clone_empty()` is now public.
+* OAuth `401 Unauthorized` without a refreshable token provider now fails after a single attempt instead of consuming the `429`/`503` retry budget.
 
 ## 0.21.0
 

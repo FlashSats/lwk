@@ -133,7 +133,7 @@ async fn test_txs_store_huge() {
         .with_merge_threshold(Some(1))
         .build()
         .unwrap();
-    let mut client = clients::asyncr::WaterfallsClientBuilder::new(url, network)
+    let client = clients::asyncr::WaterfallsClientBuilder::new(url, network)
         .concurrency(4)
         .build()
         .unwrap();

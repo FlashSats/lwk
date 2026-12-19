@@ -43,6 +43,7 @@ It's a simple make-like tool, you can either install the tool or copy-paste the 
 * [Multisig](./tests/bindings/multisig.py) Creates a multisig wallet
 * [AMP2](./tests/bindings/amp2.py) Creates an AMP2 wallet
 * [External unblind](./tests/bindings/external_unblind.py) Add an external (not belonging to the wallet) unblinded output to a PSET
+* [Async Esplora client](./tests/bindings/async_esplora_client.py) Scans, broadcasts, subscribes to Waterfalls updates and reads the chain tip without blocking the calling thread, and handles HTTP/rate-limit errors
 
 ### Build Python wheel
 
@@ -143,10 +144,12 @@ Install uniffi-bindgen-cpp:
 cargo install --locked uniffi-bindgen-cpp --git https://github.com/NordSecurity/uniffi-bindgen-cpp --tag v0.10.0+v0.31.0
 ```
 
-Build the bindings and generate the shared C++ sources:
+Build the bindings and generate the shared C++ sources. The C++ generator
+(uniffi-bindgen-cpp) does not support async functions, so build the library
+without the `esplora_async` feature:
 
 ```shell
-cargo build --release -p lwk_bindings
+cargo build --release -p lwk_bindings --no-default-features --features lightning
 mkdir cpp
 cp target/release/liblwk.so cpp/
 uniffi-bindgen-cpp --library cpp/liblwk.so --out-dir cpp
@@ -162,9 +165,9 @@ Include `lwk.cpp` in source files of your project and link LWK library in projec
 
 ### CI
 
-C++ bindings are generated in CI artifacts:
+C++ bindings are generated in CI artifacts (built without `esplora_async`):
 
-* LWK library in `bindings_<platfrom>` (for ex. `bindings-x86_64-unknown-linux-gnu`)
+* LWK library in `bindings_<platfrom>` (for ex. `bindings-x86_64-unknown-linux-gnu`) — note these default artifacts include `esplora_async`, so for C++ you should build `liblwk` with `--no-default-features --features lightning` to match the generated C++ header/source
 * Source and header files `bindings_interface_cpp`
 
 ## Go
@@ -206,6 +209,14 @@ just compare-reproducible target/reproducible-check/1 target/reproducible-check/
 
 Both builds use the same checkout path, `CARGO_HOME` and toolchain, so the check does not
 cover builds made in a different directory or environment.
+
+## Features
+
+* `lightning` (default): the Boltz (Lightning) types and methods
+* `esplora_async` (default): `AsyncEsploraClient`, `AsyncWaterfallsClient`, `AsyncWaterfallsSubscription`, and `AsyncWaterfallsReconnectingSubscription`, whose methods run on a background runtime without blocking the calling thread. Disable it when generating bindings with a generator that does not support async functions, like the C++ one
+* `simplicity`: the experimental Simplicity API
+* `test_env`: the test environment helpers `LwkTestEnv` and `LwkTestStore`
+* `foreign_bindings`: used to run the tests in `tests/bindings`
 
 ## Guidelines
 

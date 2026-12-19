@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+* Added `AsyncEsploraClient`, `AsyncWaterfallsClient`, `AsyncWaterfallsSubscription` and `AsyncWaterfallsReconnectingSubscription` with async `full_scan()`, `full_scan_to_index()`, `broadcast()`, `tip()`, `has_txs()`, `subscribe()`, `subscribe_reconnecting()` and `next_update()` (suspend functions in Kotlin, async in Swift, coroutines in Python, `Task` in C#). The Go bindings expose them as blocking methods, and the C++ ones don't include them, see the `esplora_async` feature below. Create them with `from_url()` or `from_builder()` from `EsploraClientBuilder` / `WaterfallsClientBuilder`. Work runs on the background Tokio runtime (with cancellation via coroutine/Task cancellation), the wallet is not locked during scans, and `tip()`, `broadcast()`, and `has_txs()` run concurrently on the same client.
+* Added `AnyClient::from_async_esplora()` and `AnyClient::from_async_waterfalls()` (when both `lightning` and `esplora_async` features are enabled). Breaking for exhaustive handling of `AnyClient`, which gains new sealed variants in default builds.
+* Added `LwkError.AuthenticationRequired`, `LwkError.InsufficientCredits`, and `LwkError.RateLimited` variants mapped from `lwk_wollet::Error` (covering both Esplora/Waterfalls HTTP `401`/`402`/`429` and Electrum proxy JSON-RPC denials). Persistent `503 Service Unavailable` responses now surface as `LwkError.EsploraHttpError` instead of `Generic`. The mapping is not feature-gated, so sync Esplora/Waterfalls and the Electrum-OIDC paths now surface these typed variants instead of `LwkError.Generic`.
+* Added the `max_attempts` field to `EsploraClientBuilder` and `WaterfallsClientBuilder`: the maximum number of attempts for `429`/`503` responses (default 6; OAuth `401` token refresh is handled separately).
+* Added the `esplora_async` feature, enabled by default. The C++ bindings generator (uniffi-bindgen-cpp 0.10.0) does not support async functions, so the C++ interface must be generated from a library built with `--no-default-features --features lightning`.
 * Added the `socks5` field to `ElectrumClientBuilder`, to connect to the Electrum server through a SOCKS5 proxy, e.g. Tor
 
 ## 0.21.0

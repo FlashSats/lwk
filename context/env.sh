@@ -14,7 +14,7 @@ export PIN_SERVER_IMAGE_NAME=tulipan81/blind_pin_server
 export PIN_SERVER_IMAGE_VERSION=v0.0.7
 export ANDROID_NDK_HOME="$PWD/bin/android-ndk"
 export LIB_EXT=$([ "$(uname)" = "Darwin" ] && echo "dylib" || echo "so")
-export CLASSPATH="$CLASSPATH:$PWD/bin/jna-5.13.0.jar"
+export CLASSPATH="$CLASSPATH:$PWD/bin/jna-5.13.0.jar:$PWD/bin/kotlinx-coroutines-core-jvm-1.7.3.jar"
 export PATH="$PATH:$PWD/bin/kotlinc/bin:$PWD/bin/openlogic-openjdk-11.0.21+9-linux-x64/bin:$PWD/bin/swift-6.4.0-RELEASE-debian13/usr/bin"
 export WASM_BINDGEN_TEST_TIMEOUT=60
 export AMP2_MOCK_EXEC="$PWD/target/debug/amp2_mock"

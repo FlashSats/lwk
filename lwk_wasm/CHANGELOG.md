@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+* Added the `maxAttempts` option to `EsploraClientBuilder` and `WaterfallsClientBuilder`: the maximum number of attempts for requests the server answers with `429 Too Many Requests` or `503 Service Unavailable` (default 6).
+
 ## 0.21.0
 
 * Added `Amp2::isRegistered()`.

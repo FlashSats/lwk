@@ -274,6 +274,7 @@ pub struct WolletConciseState {
     tip: (Height, BlockHash),
     last_unused: LastUnused,
     utxo_only: bool,
+    timestamps: HashMap<Height, Timestamp>,
 }
 
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -292,6 +293,16 @@ pub trait WolletState {
     fn descriptor(&self) -> WolletDescriptor;
     fn wollet_status(&self) -> u64;
     fn utxo_only(&self) -> bool;
+
+    /// Timestamps of the blocks already known, by height.
+    ///
+    /// A scan doesn't download the header of a block whose timestamp is known. Returning none,
+    /// the default, is always correct, it only costs the download of headers the wallet already
+    /// has.
+    fn timestamps(&self) -> &HashMap<Height, Timestamp> {
+        static NONE: std::sync::OnceLock<HashMap<Height, Timestamp>> = std::sync::OnceLock::new();
+        NONE.get_or_init(HashMap::new)
+    }
 }
 
 impl WolletState for WolletConciseState {
@@ -383,6 +394,10 @@ impl WolletState for WolletConciseState {
     fn utxo_only(&self) -> bool {
         self.utxo_only
     }
+
+    fn timestamps(&self) -> &HashMap<Height, Timestamp> {
+        &self.timestamps
+    }
 }
 
 impl std::fmt::Debug for Wollet {
@@ -439,6 +454,49 @@ impl WolletState for Wollet {
 
     fn utxo_only(&self) -> bool {
         self.utxo_only
+    }
+
+    fn timestamps(&self) -> &HashMap<Height, Timestamp> {
+        &self.cache.timestamps
+    }
+}
+
+/// What a scan reads: the wallet, a snapshot of it, or a pointer, reference or lock guard to
+/// either, so that everything deref coercion accepted when scans took `&Wollet` still compiles.
+///
+/// The forwarding lives here and not on [`WolletState`]: `Wollet` has inherent methods named
+/// like `WolletState`'s but returning other types, and a trait implemented for a wrapper is
+/// looked up before `Wollet`'s inherent methods, so `guard.tip()` would change meaning.
+pub trait ScanState {
+    /// The [`WolletState`] reached.
+    type State: WolletState;
+    /// Reach the [`WolletState`].
+    fn scan_state(&self) -> &Self::State;
+}
+
+impl ScanState for Wollet {
+    type State = Wollet;
+    fn scan_state(&self) -> &Self::State {
+        self
+    }
+}
+
+impl ScanState for WolletConciseState {
+    type State = WolletConciseState;
+    fn scan_state(&self) -> &Self::State {
+        self
+    }
+}
+
+// `Wollet` and `WolletConciseState` must not implement `Deref`, or this overlaps them.
+impl<D> ScanState for D
+where
+    D: std::ops::Deref,
+    D::Target: ScanState,
+{
+    type State = <D::Target as ScanState>::State;
+    fn scan_state(&self) -> &Self::State {
+        D::Target::scan_state(self)
     }
 }
 
@@ -509,6 +567,8 @@ impl Wollet {
     }
 
     /// Get a concise state of the wallet, allowing to perform a scan (like [`crate::clients::blocking::BlockchainBackend::full_scan()`]) without holding the lock on the wallet.
+    ///
+    /// The async clients accept it too, so that the wallet isn't borrowed for the whole duration of the scan.
     pub fn state(&self) -> WolletConciseState {
         let cache = &self.cache;
         WolletConciseState {
@@ -524,6 +584,7 @@ impl Wollet {
                 external: cache.last_unused_external.load(atomic::Ordering::Relaxed),
             },
             utxo_only: self.utxo_only,
+            timestamps: cache.timestamps.clone(),
         }
     }
 

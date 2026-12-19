@@ -240,19 +240,106 @@ impl BlockchainBackend for EsploraClient {
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::HashMap, time::Duration};
+    use std::{
+        collections::HashMap,
+        io::{Read, Write},
+        net::TcpListener,
+        thread,
+        time::Duration,
+    };
 
     use super::EsploraClient;
     use crate::{
         clients::{blocking::BlockchainBackend, EsploraClientBuilder},
-        Error, Network, WolletBuilder,
+        Error, Network, WolletBuilder, WolletDescriptor,
     };
-    use elements::{encode::Decodable, BlockHash};
+    use elements::{
+        encode::{Decodable, Encodable},
+        hash_types::TxMerkleNode,
+        hex::DisplayHex,
+        BlockExtData, BlockHash, BlockHeader,
+    };
 
     fn get_block(base_url: &str, hash: BlockHash) -> elements::Block {
         let url = format!("{base_url}/block/{hash}/raw");
         let response = reqwest::blocking::get(url).unwrap();
         elements::Block::consensus_decode(&response.bytes().unwrap()[..]).unwrap()
+    }
+
+    /// Start a tiny esplora-like server that knows a single tip block and an
+    /// empty history for every address, returning its base URL.
+    fn serve_esplora_tip(tip_height: u32, tip_hash: &BlockHash, tip_header_hex: &str) -> String {
+        let tip_hash = tip_hash.to_string();
+        let tip_header_hex = tip_header_hex.to_string();
+        let tip_hash_path = "/blocks/tip/hash";
+        let block_height_path = format!("/block-height/{tip_height}");
+        let block_header_path = format!("/block/{tip_hash}/header");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        thread::spawn(move || loop {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0u8; 4096];
+            let _ = stream.read(&mut request);
+            let request = String::from_utf8_lossy(&request);
+            let path = request
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .split_whitespace()
+                .nth(1)
+                .unwrap_or_default();
+            let body = if path == tip_hash_path || path == block_height_path {
+                tip_hash.clone()
+            } else if path == block_header_path {
+                tip_header_hex.clone()
+            } else if path.starts_with("/address/") {
+                "[]".to_string()
+            } else {
+                String::new()
+            };
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes());
+        });
+        format!("http://{addr}")
+    }
+
+    /// Once the wallet is up to date, a blocking scan returns `None` instead of
+    /// an update carrying only the re-fetched tip header: headers already in the
+    /// wallet state are skipped via timestamps.
+    #[test]
+    fn full_scan_unchanged_wallet_returns_none() {
+        let tip_height = 42;
+        let tip_hash = BlockHash::from_byte_array([3; 32]);
+        let tip_header = BlockHeader {
+            version: 0,
+            prev_blockhash: BlockHash::from_byte_array([1; 32]),
+            merkle_root: TxMerkleNode::from_byte_array([2; 32]),
+            time: 1234,
+            height: tip_height,
+            ext: BlockExtData::default(),
+        };
+        let mut header_bytes = vec![];
+        tip_header.consensus_encode(&mut header_bytes).unwrap();
+        let base = serve_esplora_tip(tip_height, &tip_hash, &header_bytes.to_lower_hex_string());
+
+        let descriptor: WolletDescriptor = lwk_test_util::TEST_DESCRIPTOR.parse().unwrap();
+        let mut wollet = WolletBuilder::new(Network::Liquid, descriptor)
+            .build()
+            .unwrap();
+        let mut client = EsploraClientBuilder::new(&base, Network::Liquid)
+            .build_blocking()
+            .unwrap();
+
+        let update = client.full_scan(&wollet).unwrap().unwrap();
+        wollet.apply_update(update).unwrap();
+
+        assert!(
+            client.full_scan(&wollet).unwrap().is_none(),
+            "wallet is up to date, no update expected"
+        );
     }
 
     #[ignore = "Should be integration test, but it is testing private function"]
@@ -336,7 +423,7 @@ mod tests {
         let err = client.full_scan(&wollet).unwrap_err();
         assert!(matches!(err, Error::ScanTimeout(t) if t == scan_timeout));
 
-        let mut client = builder.build().unwrap();
+        let client = builder.build().unwrap();
         let rt = tokio::runtime::Runtime::new().unwrap();
         let err = rt.block_on(client.full_scan(&wollet)).unwrap_err();
         assert!(matches!(err, Error::ScanTimeout(t) if t == scan_timeout));

@@ -236,8 +236,7 @@ pub trait BlockchainBackend {
         state: &S,
     ) -> Result<Vec<(Height, Timestamp)>, Error> {
         let mut result = vec![];
-        let heights_in_db: HashSet<Height> =
-            state.heights().iter().filter_map(|(_, h)| *h).collect();
+        let heights_in_db: HashSet<Height> = state.timestamps().keys().cloned().collect();
         let heights_to_download: Vec<Height> = history_txs_heights_plus_tip
             .difference(&heights_in_db)
             .cloned()

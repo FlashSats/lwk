@@ -72,19 +72,18 @@ jobs:
         if:  matrix.os == 'macos-15'
 
   build-cpp:
-    needs: build
     runs-on: ubuntu-22.04
     steps:
       - name: Checkout
         uses: actions/checkout@v6
-      - uses: actions/download-artifact@v8
-        with:
-          name: bindings-x86_64-unknown-linux-gnu
-          path: target/
+      - run: rm rust-toolchain.toml # otherwise try to use version specified in it
       - uses: dtolnay/rust-toolchain@stable
+      # uniffi-bindgen-cpp doesn't support async functions, so the library it reads is built
+      # without the async client, instead of taking it from the build job
+      - run: cargo build --release -p lwk_bindings --no-default-features --features lightning
       - run: |
           cargo install --locked uniffi-bindgen-cpp --git https://github.com/NordSecurity/uniffi-bindgen-cpp --tag v0.10.0+v0.31.0
-          uniffi-bindgen-cpp --library target/liblwk.so --out-dir target
+          uniffi-bindgen-cpp --library target/release/liblwk.so --out-dir target
       - run: ls -l target
       - name: Archive cpp language interface
         uses: actions/upload-artifact@v7

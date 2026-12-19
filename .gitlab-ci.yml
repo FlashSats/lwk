@@ -535,6 +535,12 @@ bindings:
     JAVA_OPTS: "-Xmx2g"
   script:
     - cp ./context/env.sh / && cd / && . ./env.sh && cd -
+    # TODO: remove once lwk-builder image is rebuilt with context/download_bins.sh
+    - |
+      if [ ! -f /bin/kotlinx-coroutines-core-jvm-1.7.3.jar ]; then
+        wget -q -O /bin/kotlinx-coroutines-core-jvm-1.7.3.jar "https://repo1.maven.org/maven2/org/jetbrains/kotlinx/kotlinx-coroutines-core-jvm/1.7.3/kotlinx-coroutines-core-jvm-1.7.3.jar"
+        echo "1ab3acc38f3e7355c4f9d1ec62107a46fa73c899f3070d055e5d4373dfe67e12  /bin/kotlinx-coroutines-core-jvm-1.7.3.jar" | sha256sum -c -
+      fi
     - cargo build -p amp2_mock && export AMP2_MOCK_EXEC=$PWD/target/debug/amp2_mock
     - cargo test -p lwk_bindings --features foreign_bindings,test_env -- --test-threads=2
 
@@ -557,9 +563,12 @@ csharp:
 
 cpp:
   stage: test
-  needs: [build_bindings]
+  needs: []
   extends: .base
   script:
+    # uniffi-bindgen-cpp doesn't support async functions, so the library it reads is built
+    # without the async client, instead of taking the one of build_bindings
+    - cargo build --release --locked -p lwk_bindings --no-default-features --features lightning
     - mkdir cpp
     - cp target/release/liblwk.so cpp/
     - uniffi-bindgen-cpp --library cpp/liblwk.so --out-dir cpp

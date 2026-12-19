@@ -52,7 +52,7 @@ async fn test_single_address_tr_async() {
     let pk = "0202020202020202020202020202020202020202020202020202020202020202";
 
     let desc = format!("ct({view_key},eltr({pk}))");
-    let mut client =
+    let client =
         lwk_wollet::asyncr::EsploraClient::new(Network::default_regtest(), &env.esplora_url());
     let network = Network::default_regtest();
     let descriptor: WolletDescriptor = desc.parse().unwrap();

@@ -135,6 +135,13 @@ impl EsploraClientBuilder {
         self.inner.max_response_size(bytes as usize).into()
     }
 
+    /// Set the maximum number of attempts for requests the server answers with
+    /// `429 Too Many Requests` or `503 Service Unavailable`, default is 6.
+    #[wasm_bindgen(js_name = maxAttempts)]
+    pub fn max_attempts(self, max_attempts: u32) -> Self {
+        self.inner.max_attempts(max_attempts).into()
+    }
+
     /// Set a timeout in seconds for requests. The timeout should be a `u8`.
     ///
     /// **Experimental**: This API may change without notice.
@@ -193,6 +200,13 @@ impl WaterfallsClientBuilder {
     #[wasm_bindgen(js_name = maxResponseSize)]
     pub fn max_response_size(self, bytes: u32) -> Self {
         self.inner.max_response_size(bytes as usize).into()
+    }
+
+    /// Set the maximum number of attempts for requests the server answers with
+    /// `429 Too Many Requests` or `503 Service Unavailable`, default is 6.
+    #[wasm_bindgen(js_name = maxAttempts)]
+    pub fn max_attempts(self, max_attempts: u32) -> Self {
+        self.inner.max_attempts(max_attempts).into()
     }
 
     /// Set a timeout in seconds for requests. The timeout should be a `u8`.

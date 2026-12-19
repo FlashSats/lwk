@@ -15,8 +15,11 @@ const ERROR_BODY_MAX_CHARS: usize = 500;
 pub(crate) async fn error_for_status(url: &str, response: Response) -> Error {
     let status = response.status().as_u16();
     // Map the authenticated-backend "out of credits" denial to the common variant so callers do
-    // not have to match a transport-specific HTTP status. 401 and 429 are retried by the esplora
-    // client and surface via retry-exhaustion (mapped there), so only 402 reaches here.
+    // not have to match a transport-specific HTTP status. The Esplora client's retry path
+    // handles `429`/`503` retries and refreshes the token on `401` by itself, but exhausted
+    // `503`s still surface here, as does every non-success status of the OAuth token endpoint:
+    // bad OAuth credentials therefore fail with `EsploraHttpError { 401 }` rather than
+    // `AuthenticationRequired`.
     if status == 402 {
         return Error::InsufficientCredits;
     }
