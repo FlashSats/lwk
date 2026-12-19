@@ -354,7 +354,12 @@ mod tests {
             Arc,
         },
         thread,
-        time::Duration,
+        time::{Duration, Instant},
+    };
+
+    use elements::{
+        encode::Encodable, hash_types::TxMerkleNode, hex::DisplayHex, BlockExtData, BlockHash,
+        BlockHeader,
     };
 
     use crate::{
@@ -574,5 +579,158 @@ mod tests {
             Err(err) => err,
         };
         assert!(matches!(err, Error::EsploraHttpError { status: 422, .. }));
+    }
+
+    /// One of the `txs_seen` map keys of a Waterfalls page: a plain `elwpkh`
+    /// descriptor for the given chain index, with its checksum.
+    ///
+    /// The page loop only uses the keys to select the chain (`/0/*` maps to
+    /// `Chain::External`, `/1/*` to `Chain::Internal`): the scripts are derived
+    /// by the state from the wallet descriptor itself.
+    fn waterfalls_page_key(chain: u32) -> String {
+        let without_checksum = lwk_test_util::TEST_DESCRIPTOR
+            .split('#')
+            .next()
+            .unwrap()
+            .strip_suffix(')')
+            .unwrap();
+        let elwpkh = &without_checksum[without_checksum.find("elwpkh(").unwrap()..];
+        let desc = elwpkh.replace("<0;1>/*", &format!("{chain}/*"));
+        format!(
+            "{desc}#{}",
+            elements_miniscript::descriptor::checksum::desc_checksum(&desc).unwrap()
+        )
+    }
+
+    /// Start a tiny Waterfalls-like server returning its base URL.
+    ///
+    /// It serves `page_body` for the waterfalls descriptor endpoint and a fixed
+    /// tip block for the Esplora compatibility endpoints (`/blocks/tip/hash`,
+    /// `/block-height/{h}` and `/block/{hash}/header`).
+    fn serve_waterfalls_tip(
+        page_body: String,
+        tip_height: u32,
+        tip_hash: &BlockHash,
+        tip_header_hex: &str,
+    ) -> String {
+        let tip_hash = tip_hash.to_string();
+        let tip_header_hex = tip_header_hex.to_string();
+        let tip_hash_path = "/blocks/tip/hash";
+        let block_height_path = format!("/block-height/{tip_height}");
+        let block_header_path = format!("/block/{tip_hash}/header");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        thread::spawn(move || loop {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0u8; 4096];
+            let _ = stream.read(&mut request);
+            let request = String::from_utf8_lossy(&request);
+            let path = request
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .split_whitespace()
+                .nth(1)
+                .unwrap_or_default();
+            let body = if path.starts_with("/v2/waterfalls") {
+                page_body.clone()
+            } else if path == tip_hash_path || path == block_height_path {
+                tip_hash.clone()
+            } else if path == block_header_path {
+                tip_header_hex.to_string()
+            } else {
+                String::new()
+            };
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes());
+        });
+        format!("http://{addr}")
+    }
+
+    /// The scan must keep yielding during the CPU-bound page derivation, so the
+    /// scan timeout can fire while it runs: compare a timed scan with a complete
+    /// one through a tolerant ratio (no absolute bound, so the test stays stable
+    /// across machines). If the loop stopped yielding, the timeout could only
+    /// fire once the whole page (2x999 scripts) is derived, taking almost as
+    /// long as the complete scan and breaking the ratio.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn scan_timeout_fires_during_waterfalls_derivation() {
+        // A single page with 999 unused addresses per chain: `total` stays below
+        // `WATERFALLS_MAX_ADDRESSES` so the scan ends after the first page.
+        let page_body = serde_json::json!({
+            "txs_seen": {
+                waterfalls_page_key(0): vec![serde_json::Value::Array(Vec::new()); 999],
+                waterfalls_page_key(1): vec![serde_json::Value::Array(Vec::new()); 999],
+            },
+            "page": 0,
+            "tip": null,
+        })
+        .to_string();
+
+        let tip_height = 42;
+        let tip_hash = BlockHash::from_byte_array([3; 32]);
+        let tip_header = BlockHeader {
+            version: 0,
+            prev_blockhash: BlockHash::from_byte_array([1; 32]),
+            merkle_root: TxMerkleNode::from_byte_array([2; 32]),
+            time: 1234,
+            height: tip_height,
+            ext: BlockExtData::default(),
+        };
+        let mut header_bytes = vec![];
+        tip_header.consensus_encode(&mut header_bytes).unwrap();
+        let base_url = serve_waterfalls_tip(
+            page_body,
+            tip_height,
+            &tip_hash,
+            &header_bytes.to_lower_hex_string(),
+        );
+
+        // The complete scan succeeds and derives every script of the page.
+        let mut full_client = WaterfallsClientBuilder::new(&base_url, Network::Liquid)
+            .scan_timeout(Duration::from_secs(60))
+            .build()
+            .unwrap();
+        full_client.avoid_encryption();
+        let full_wollet = WolletBuilder::new(Network::Liquid, descriptor())
+            .build()
+            .unwrap();
+        let start = Instant::now();
+        let update = full_client.full_scan(&full_wollet).await.unwrap();
+        let full_elapsed = start.elapsed();
+        assert_eq!(
+            update.unwrap().scripts_with_blinding_pubkey.len(),
+            2 * 999,
+            "the page should derive all its addresses"
+        );
+
+        // The same scan with a timeout expiring during the page derivation fails
+        // well before the complete scan, because the derivation loop yields.
+        let timed_scan_timeout = Duration::from_millis(5);
+        let mut timed_client = WaterfallsClientBuilder::new(&base_url, Network::Liquid)
+            .scan_timeout(timed_scan_timeout)
+            .build()
+            .unwrap();
+        timed_client.avoid_encryption();
+        let timed_wollet = WolletBuilder::new(Network::Liquid, descriptor())
+            .build()
+            .unwrap();
+        let start = Instant::now();
+        let err = timed_client.full_scan(&timed_wollet).await.unwrap_err();
+        let timed_elapsed = start.elapsed();
+        assert!(
+            matches!(err, Error::ScanTimeout(t) if t == timed_scan_timeout),
+            "expected the scan timeout to fire during derivation, got {err}"
+        );
+
+        assert!(
+            timed_elapsed * 2 < full_elapsed,
+            "the scan timeout took {timed_elapsed:?}, comparable to the complete scan \
+             ({full_elapsed:?}): the derivation loop is not yielding, so the timeout \
+             can only fire after the whole page has been derived"
+        );
     }
 }

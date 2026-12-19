@@ -1,4 +1,4 @@
-use crate::async_util::{async_sleep, with_timeout};
+use crate::async_util::{async_sleep, async_yield, with_timeout};
 use crate::clients::http::read_body_up_to;
 use crate::clients::oauth::{error_for_status, fetch_oauth_token};
 use crate::clients::{try_unblind, Capability, History, TokenProvider};
@@ -45,6 +45,16 @@ pub use waterfalls::{WaterfallsReconnectingSubscription, WaterfallsSubscription}
 // TODO: Perhaps the waterfalls server's MAX_ADDRESSES could be configurable and return
 // the max page size in the response, so we know when we have to request another page
 const WATERFALLS_MAX_ADDRESSES: usize = 1_000;
+
+/// Yield to the async runtime every this many newly derived addresses while
+/// processing Waterfalls pages, so cancellation (dropping the scan future) and
+/// the scan timeout can take effect promptly during CPU-bound derivation.
+///
+/// 128 derivations take about 13 ms on a desktop (~100 us per script measured),
+/// leaving headroom under the 200 ms cancellation budget. UNVERIFIED: mobile
+/// is slower and this repo's tests only pin the yield's effect on the scan
+/// timeout, not the per-script time.
+const WATERFALLS_DERIVATION_YIELD_EVERY: usize = 128;
 
 #[derive(Debug, Default)]
 struct WaterfallsCache {
@@ -766,6 +776,10 @@ impl EsploraClient {
         let mut scripts_by_address = HashMap::new();
         let mut has_more = HashSet::new();
         let mut retry_count = 0;
+        // Number of addresses actually derived in this scan (cache misses):
+        // derivation is the CPU-bound part of the page loop, we yield regularly
+        // so the scan stays cancellable while it runs.
+        let mut new_derivations: usize = 0;
         const MAX_RETRIES: usize = 1;
 
         loop {
@@ -842,6 +856,10 @@ impl EsploraClient {
                     if !cached {
                         data.scripts
                             .insert(script.clone(), (chain, child, blinding_pubkey));
+                        new_derivations += 1;
+                        if new_derivations.is_multiple_of(WATERFALLS_DERIVATION_YIELD_EVERY) {
+                            async_yield().await;
+                        }
                     }
                     if let Some(address) =
                         Address::from_script(&script, None, self.network.address_params())
@@ -1253,8 +1271,14 @@ impl EsploraClient {
                     ),
                     None => {
                         log::debug!("fetching authentication token");
-                        let token =
-                            fetch_oauth_token(&self.client, url, client_id, client_secret).await?;
+                        let token = fetch_oauth_token(
+                            &self.client,
+                            url,
+                            client_id,
+                            client_secret,
+                            self.timeout,
+                        )
+                        .await?;
                         *cached_token = Some(token.clone());
                         (
                             builder.header("Authorization", format!("Bearer {token}")),
@@ -1759,6 +1783,7 @@ mod tests {
             staging_login,
             &client_id,
             &client_secret,
+            None,
         )
         .await
         .unwrap();

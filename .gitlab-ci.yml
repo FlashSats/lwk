@@ -581,6 +581,29 @@ cpp:
     paths:
       - cpp
 
+ubrn:
+  stage: test
+  needs: [build_bindings]
+  extends: .base
+  script:
+    # Generate the React Native (JSI) bindings from the same library the other
+    # generators read, and pin the async surface: the generated fullScan
+    # signature carries the optional `{ signal: AbortSignal }` cancellation bag.
+    # TODO: remove once the lwk-builder image is rebuilt with the ubrn generator (context/Dockerfile)
+    - |
+      if ! command -v uniffi-bindgen-react-native >/dev/null; then
+        cargo install --locked --git https://github.com/jhugman/uniffi-bindgen-react-native --tag 0.31.0-8 uniffi-bindgen-react-native
+      fi
+    - mkdir -p ubrn/ts ubrn/cpp
+    - cp target/release/liblwk.so ubrn/
+    - (cd lwk_bindings && uniffi-bindgen-react-native generate jsi bindings --library --crate lwk --no-format --ts-dir ../ubrn/ts --cpp-dir ../ubrn/cpp ../ubrn/liblwk.so)
+    - |
+      LWK_TS=$(find ubrn/ts -name lwk.ts | head -n1)
+      grep -F 'async fullScan(wollet: WolletLike, asyncOpts_?: { signal: AbortSignal }): Promise<UpdateLike | undefined>' "$LWK_TS"
+  artifacts:
+    paths:
+      - ubrn
+
 just:
   stage: test
   needs: []

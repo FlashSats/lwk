@@ -160,11 +160,11 @@ fn blocking_runtime() -> Result<&'static tokio::runtime::Runtime, LwkError> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
-    use super::{blocking_runtime, run_blocking, runtime, worker_threads};
+    use super::{blocking_runtime, run_blocking, run_on_tokio, runtime, worker_threads};
 
     /// The owned runtime runs `worker_threads()` CPU-bound tasks concurrently:
     /// each task spins without yielding until all of them have incremented the
@@ -244,5 +244,69 @@ mod tests {
         });
         assert!(ids.len() > 1, "tasks did not run concurrently: {ids:?}");
         assert!(ids.len() <= 8, "pool spawned {} threads", ids.len());
+    }
+
+    /// Dropping the future returned by `run_on_tokio` aborts the spawned task
+    /// promptly: the task future is dropped, so its `Drop` values run. Pins the
+    /// cancellation behavior documented on the async client methods.
+    #[test]
+    fn dropping_the_future_aborts_the_task_promptly() {
+        use std::future::Future;
+
+        /// Sets `started` when constructed and `dropped` when dropped.
+        struct DropProbe {
+            dropped: Arc<AtomicBool>,
+        }
+        impl DropProbe {
+            fn new(started: Arc<AtomicBool>, dropped: Arc<AtomicBool>) -> Self {
+                started.store(true, Ordering::SeqCst);
+                Self { dropped }
+            }
+        }
+        impl Drop for DropProbe {
+            fn drop(&mut self) {
+                self.dropped.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let started = Arc::new(AtomicBool::new(false));
+        let dropped = Arc::new(AtomicBool::new(false));
+        let task_started = Arc::clone(&started);
+        let task_dropped = Arc::clone(&dropped);
+        let mut fut = Box::pin(run_on_tokio(async move {
+            let _probe = DropProbe::new(task_started, task_dropped);
+            std::future::pending::<Result<(), crate::LwkError>>().await
+        }));
+
+        let waker = std::task::Waker::noop();
+        let poll = fut
+            .as_mut()
+            .poll(&mut std::task::Context::from_waker(waker));
+        assert!(
+            matches!(poll, std::task::Poll::Pending),
+            "run_on_tokio resolved while the task was still pending"
+        );
+
+        // The task must have started (constructing the probe) before the future
+        // is dropped: aborting a task that never ran would not run any `Drop`.
+        let deadline = Instant::now() + Duration::from_millis(200);
+        while !started.load(Ordering::SeqCst) {
+            assert!(
+                Instant::now() < deadline,
+                "spawned task did not start within 200ms"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        drop(fut);
+
+        let deadline = Instant::now() + Duration::from_millis(200);
+        while !dropped.load(Ordering::SeqCst) {
+            assert!(
+                Instant::now() < deadline,
+                "dropping the run_on_tokio future did not abort the task within 200ms"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 }

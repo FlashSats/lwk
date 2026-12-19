@@ -171,6 +171,25 @@ C++ bindings are generated in CI artifacts (built without `esplora_async`):
 * LWK library in `bindings_<platfrom>` (for ex. `bindings-x86_64-unknown-linux-gnu`) — note these default artifacts include `esplora_async`, so for C++ you should build `liblwk` with `--no-default-features --features lightning` to match the generated C++ header/source
 * Source and header files `bindings_interface_cpp`
 
+## React Native
+
+Generate the JSI bindings with [uniffi-bindgen-react-native](https://github.com/jhugman/uniffi-bindgen-react-native) 0.31.0-8 (install it from its git tag, or from npm as `uniffi-bindgen-react-native@0.31.0-8`; it is not published on crates.io. This version is compatible with the UniFFI `=0.31.2` this crate pins):
+
+```shell
+cargo build --release -p lwk_bindings
+cargo install --locked --git https://github.com/jhugman/uniffi-bindgen-react-native --tag 0.31.0-8 uniffi-bindgen-react-native
+cd lwk_bindings
+uniffi-bindgen-react-native generate jsi bindings --library --crate lwk --no-format --ts-dir ../ts --cpp-dir ../cpp ../target/release/liblwk.so
+```
+
+The async functions (`AsyncEsploraClient`, `AsyncWaterfallsClient`, the `*_async` methods) generate `Promise<T>` with an optional last argument `{ signal: AbortSignal }`: when the signal fires the call rejects with an `AbortError` (a plain `Error` whose `name` is `"AbortError"`). UNVERIFIED: only the generated TypeScript signature is pinned by CI, this runtime behavior is not exercised in this repo. Cancellation takes effect at the next await point. Note that cancelling `broadcast()` may not stop the transaction from being transmitted: the request may already have been sent, cancelling only stops waiting for the answer.
+
+The blocking-pool `*_async` methods on `Wollet`, `TxBuilder` and `Signer` are NOT stopped by cancellation: work already dispatched runs to completion (a cancelled `finish_async()` still consumes the builder; a cancelled `apply_update_async()` still applies and persists).
+
+### CI
+
+React Native bindings are also generated in CI, in the `bindings-interface-ubrn` artifact.
+
 ## Go
 
 ### Example
