@@ -168,12 +168,24 @@ Add a `just` recipe when adding a complex flow.
 - Functions/Methods: `snake_case` (e.g., `full_scan_with_electrum_client`)
 - Constants: `SCREAMING_SNAKE_CASE` (e.g., `LIQUID_SOCKET`)
 - Feature flags: `snake_case` (e.g., `foreign_bindings`, `test_emulator`)
+- Use the same name for the same concept as the surrounding code: a method
+  must not invent a synonym for a field, type or variable the caller
+  already uses
 
 ### Documentation
 - Require docs on public items: `#![warn(missing_docs)]`
 - Use `//!` for module-level documentation
 - Document all public functions with examples where appropriate
 - Mark feature-gated items: `#[cfg_attr(docsrs, feature(doc_cfg))]`
+- Error-message text is API surface: keep it accurate and consistent with
+  sibling errors, and stable unless the change is intentional
+- A claim about runtime behavior (in docs, comments, commit messages or a
+  PR description) ships with the test that pins it in the same change; if
+  it cannot be tested here, mark it `UNVERIFIED:` at the site instead of
+  stating it as fact
+- When adding an example or test file that belongs to a listed set (e.g.
+  the bindings examples in the `lwk_bindings` README), list it there too;
+  every FFI change gets a CHANGELOG entry (see `lwk_bindings/AGENTS.md`)
 
 ### Type Patterns
 - Use `pub type` aliases for common types (e.g., `pub type BlindingPublicKey = elements::secp256k1_zkp::PublicKey`)
@@ -193,6 +205,24 @@ Format: `context: <description>`
   the message itself; links to public resources (e.g. upstream issues) are fine.
 - Do not add "Co-Authored-By: <LLM>" as this provides free advertising for the model.
   The commit author is fully responsible for the commit changes, the LLM is not.
+
+### Commits, CI and merge readiness
+- One logical change per commit: split by crate/concern; a fix and its
+  test may be separate commits (fix first, so reverting it shows the test
+  failing); squash back-and-forth before review and drop commits that
+  undo earlier ones. Structure-only reshaping and behavior changes go in
+  separate commits.
+- New checks must run on all CI systems in use (GitHub Actions and GitLab
+  CI), not just one; a failing job is investigated before merge — if a
+  failure is unrelated, say so explicitly in the PR instead of ignoring it.
+- Update branches by rebasing on upstream `master` (`git fetch` +
+  `git rebase upstream/master`); do not merge `master` into a feature branch.
+- Open PRs ready for review, not drafts, unless genuinely work in
+  progress; deliver as a finished feature (folded commits, a description
+  stating what/why/was-verified) rather than a trail of iterative fixups.
+- The review lenses in `.agents/skills/review/lenses/07-*.md` and
+  `08-*.md` check diffs against the rules in this file and the Commit
+  Messages section above.
 
 ### Feature Flags
 - Default features should be minimal but functional
