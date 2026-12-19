@@ -1271,8 +1271,14 @@ impl EsploraClient {
                     ),
                     None => {
                         log::debug!("fetching authentication token");
-                        let token =
-                            fetch_oauth_token(&self.client, url, client_id, client_secret).await?;
+                        let token = fetch_oauth_token(
+                            &self.client,
+                            url,
+                            client_id,
+                            client_secret,
+                            self.timeout,
+                        )
+                        .await?;
                         *cached_token = Some(token.clone());
                         (
                             builder.header("Authorization", format!("Bearer {token}")),
@@ -1777,6 +1783,7 @@ mod tests {
             staging_login,
             &client_id,
             &client_secret,
+            None,
         )
         .await
         .unwrap();

@@ -175,7 +175,14 @@ impl EsploraClientBuilder {
         self
     }
 
-    /// Set a timeout in seconds for requests
+    /// Set a timeout in seconds for requests, default is 5.
+    ///
+    /// The timeout covers a single HTTP attempt, including reading the body.
+    /// A request that exceeds it fails without being retried: timeouts do not
+    /// consume the [`Self::max_attempts`] budget.
+    /// Subscription streams (see
+    /// [`crate::clients::asyncr::WaterfallsClient::subscribe()`]) are not
+    /// subject to this timeout.
     pub fn timeout(mut self, timeout: u8) -> Self {
         self.timeout = Some(timeout);
         self
@@ -219,7 +226,7 @@ impl EsploraClientBuilder {
     /// Set the maximum duration of a scan, default is 10 minutes.
     ///
     /// Unlike [`Self::timeout`], which applies to each request, this bounds the whole scan,
-    /// including retries, backoff and downloading transactions and headers.
+    /// including retries, backoff, `Retry-After` waits and downloading transactions and headers.
     /// A scan exceeding it fails with [`crate::Error::ScanTimeout`].
     /// Increase it for wallets with a very large history.
     pub fn scan_timeout(mut self, scan_timeout: std::time::Duration) -> Self {
@@ -287,6 +294,8 @@ impl WaterfallsClientBuilder {
     }
 
     /// Set a timeout in seconds for requests.
+    ///
+    /// See [`EsploraClientBuilder::timeout`].
     pub fn timeout(mut self, timeout: u8) -> Self {
         self.inner.timeout = Some(timeout);
         self
