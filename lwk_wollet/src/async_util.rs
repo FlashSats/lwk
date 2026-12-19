@@ -47,6 +47,23 @@ pub async fn async_sleep(millis: u64) -> Result<(), Error> {
     Ok(())
 }
 
+/// Yield to the async runtime, letting other tasks (e.g. the timeout racing this
+/// future in [`with_timeout`]) make progress.
+#[cfg(target_arch = "wasm32")]
+pub async fn async_yield() {
+    // A `setTimeout(0)` schedules a macrotask: the event loop gets a chance to
+    // run pending timers (like the one backing [`async_sleep`]), which a
+    // microtask-based yield would starve.
+    let _ = async_sleep(0).await;
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+/// Yield to the async runtime, letting other tasks (e.g. the timeout racing this
+/// future in [`with_timeout`]) make progress.
+pub async fn async_yield() {
+    tokio::task::yield_now().await;
+}
+
 /// The function named `name` on the global object, if any.
 #[cfg(target_arch = "wasm32")]
 fn global_function(global: &js_sys::Object, name: &str) -> Option<js_sys::Function> {

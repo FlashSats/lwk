@@ -77,3 +77,6 @@ RUN cargo install --locked uniffi-bindgen-cpp --git https://github.com/NordSecur
 RUN wget -qO- https://go.dev/dl/go1.24.3.linux-amd64.tar.gz | tar -C /usr/local -xz && ln -s /usr/local/go/bin/go /usr/local/bin/go
 
 RUN cargo install --locked uniffi-bindgen-go --git https://github.com/NordSecurity/uniffi-bindgen-go --tag v0.7.1+v0.31.0
+
+# React Native bindings generator, pinned to the UniFFI 0.31.2-compatible tag
+RUN cargo install --locked --git https://github.com/jhugman/uniffi-bindgen-react-native --tag 0.31.0-8 uniffi-bindgen-react-native

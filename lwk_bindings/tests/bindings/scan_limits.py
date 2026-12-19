@@ -53,11 +53,15 @@ def serve(handler):
 
 
 def assert_scan_fails(client, wollet, expected_error):
+    """`expected_error` is an `LwkError` variant type, or a substring of its message."""
     start = time.monotonic()
     try:
         client.full_scan(wollet)
     except LwkError as e:
-        assert expected_error in str(e), f"unexpected error: {e}"
+        if isinstance(expected_error, type):
+            assert isinstance(e, expected_error), f"unexpected error: {e}"
+        else:
+            assert expected_error in str(e), f"unexpected error: {e}"
         return time.monotonic() - start
     raise AssertionError(f"scan should fail with {expected_error}")
 
@@ -79,8 +83,9 @@ builder = EsploraClientBuilder(
 client = EsploraClient.from_builder(builder)
 
 # The server never completes a response: the scan stops after `scan_timeout`,
-# well before the per-request timeout (5 seconds) would.
-elapsed = assert_scan_fails(client, wollet, "ScanTimeout")
+# well before the per-request timeout (5 seconds) would. It surfaces as the
+# typed `LwkError.ScanTimeout` variant.
+elapsed = assert_scan_fails(client, wollet, LwkError.ScanTimeout)
 assert elapsed < 4, f"scan took {elapsed:.1f}s"
 
 # The server answers with more bytes than allowed.
@@ -91,7 +96,7 @@ assert_scan_fails(client, wollet, "ResponseTooLarge")
 # The same options are available on Waterfalls clients.
 builder = WaterfallsClientBuilder(base_url=slow_url, network=network, scan_timeout=1)
 client = WaterfallsClient.from_builder(builder)
-elapsed = assert_scan_fails(client, wollet, "ScanTimeout")
+elapsed = assert_scan_fails(client, wollet, LwkError.ScanTimeout)
 assert elapsed < 4, f"scan took {elapsed:.1f}s"
 
 builder = WaterfallsClientBuilder(base_url=small_url, network=network, max_response_size=1)

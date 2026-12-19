@@ -113,6 +113,36 @@ jobs:
           name: bindings-interface-csharp
           path: target/lwk.cs
 
+  build-ubrn:
+    needs: build
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+      - uses: actions/download-artifact@v8
+        with:
+          name: bindings-x86_64-unknown-linux-gnu
+          path: target/
+      - uses: dtolnay/rust-toolchain@stable
+      - run: |
+          cargo install --locked --git https://github.com/jhugman/uniffi-bindgen-react-native --tag 0.31.0-8 uniffi-bindgen-react-native
+      - name: Generate the React Native (JSI) bindings
+        working-directory: lwk_bindings
+        run: |
+          mkdir -p ../target/ubrn/ts ../target/ubrn/cpp
+          uniffi-bindgen-react-native generate jsi bindings --library --crate lwk --no-format --ts-dir ../target/ubrn/ts --cpp-dir ../target/ubrn/cpp ../target/liblwk.so
+      - name: Check the generated TypeScript exposes the async clients
+        run: |
+          LWK_TS=$(find target/ubrn/ts -name lwk.ts | head -n1)
+          grep -F 'async fullScan(wollet: WolletLike, asyncOpts_?: { signal: AbortSignal }): Promise<UpdateLike | undefined>' "$LWK_TS"
+          test "$(grep -c 'signal: AbortSignal' "$LWK_TS")" -gt 0
+      - run: ls -R target/ubrn
+      - name: Archive ubrn language interface
+        uses: actions/upload-artifact@v7
+        with:
+          name: bindings-interface-ubrn
+          path: target/ubrn/
+
   build-nuget:
     needs: build-csharp
     runs-on: ubuntu-22.04

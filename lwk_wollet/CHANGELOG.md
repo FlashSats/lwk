@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+* Waterfalls page derivation now yields to the async runtime every 128 newly derived addresses, so dropping a scan future (cancellation) and `scan_timeout` take effect promptly during the CPU-bound derivation of pages.
+* The OAuth token fetch of `TokenProvider::Blockstream` is now bounded by the client's per-request `timeout`, so a stalled token endpoint cannot hang a request without a deadline.
 * Security: the `Debug` output of the async Esplora/Waterfalls clients no longer prints the inner `reqwest::Client`, whose `default_headers` may contain an `Authorization` value set by the caller (e.g. via `EsploraClientBuilder::header()`).
 * `Wollet` default `merge_threshold` is now `Some(1)` (was `None`): now by default `Wollet`'s `Update`s are merged into a single one. To support this, `WolletBuilder`'s default (unconfigured) updates store changed from `FakeStore` to `MemoryStore`.
 * Breaking: `IssuanceDetails` fields are private, read them with the new getters; `asset_amount` and `token_amount` are replaced by `asset_satoshi()`, `token_satoshi()`, `asset_is_confidential()` and `token_is_confidential()`.
