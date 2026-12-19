@@ -67,7 +67,7 @@ just kotlin
 
 ## React Native
 
-LWK does not currently publish first-party React Native bindings.
+LWK does not currently publish first-party React Native bindings. Generate the JSI bindings from source with `uniffi-bindgen-react-native` (install from its `0.31.0-8` git tag); async functions take an optional `{ signal: AbortSignal }` and reject with an `AbortError` when cancelled. See the [lwk_bindings README](https://github.com/Blockstream/lwk/blob/master/lwk_bindings/README.md#react-native).
 
 ## Go
 
