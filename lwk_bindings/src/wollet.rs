@@ -1,3 +1,5 @@
+#[cfg(feature = "esplora_async")]
+use crate::async_runtime::run_blocking;
 use crate::desc::WolletDescriptor;
 use crate::network::Network;
 use crate::store::ForeignStoreLink;
@@ -89,8 +91,7 @@ impl Wollet {
     pub fn address(&self, index: Option<u32>) -> Result<Arc<AddressResult>, LwkError> {
         // TODO test this method assert the first address with many different supported descriptor in different networks
         let wollet = self.inner.lock()?;
-        let address = wollet.address(index)?;
-        Ok(Arc::new(address.into()))
+        address_with(&wollet, index)
     }
 
     /// Get a wallet change address
@@ -128,8 +129,7 @@ impl Wollet {
     /// Callers should either avoid applying updates and transactions, or they can catch the error and wait for a new full scan to be completed and applied.
     pub fn apply_update(&self, update: &Update) -> Result<(), LwkError> {
         let mut wollet = self.inner.lock()?;
-        wollet.apply_update(update.clone().into())?;
-        Ok(())
+        apply_update_with(&mut wollet, update.clone().into())
     }
 
     /// Apply a transaction to the wallet state
@@ -149,22 +149,13 @@ impl Wollet {
     /// `Error::UpdateOnDifferentStatus`, make sure to either avoid it or handle the error properly.
     pub fn apply_transaction(&self, tx: &Transaction) -> Result<(), LwkError> {
         let mut wollet = self.inner.lock()?;
-        wollet.apply_transaction(tx.clone().into())?;
-        Ok(())
+        apply_transaction_with(&mut wollet, tx.clone().into())
     }
 
     /// Get the wallet balance
     pub fn balance(&self) -> Result<HashMap<AssetId, u64>, LwkError> {
-        let m: HashMap<_, _> = self
-            .inner
-            .lock()?
-            .balance()?
-            .as_ref()
-            .clone()
-            .into_iter()
-            .map(|(k, v)| (k.into(), v))
-            .collect();
-        Ok(m)
+        let wollet = self.inner.lock()?;
+        balance_with(&wollet)
     }
 
     /// Get all the wallet transactions
@@ -178,21 +169,8 @@ impl Wollet {
         offset: u32,
         limit: u32,
     ) -> Result<Vec<Arc<WalletTx>>, LwkError> {
-        let opt = lwk_wollet::TxsOpt {
-            offset: Some(offset as usize),
-            limit: Some(limit as usize),
-            // skip transactions that cannot be unblinded by the wollet (default)
-            with_cannot_unblind: false,
-            ..Default::default()
-        };
-        let txs: Vec<WalletTx> = self
-            .inner
-            .lock()?
-            .txs(&opt)?
-            .into_iter()
-            .map(TryInto::try_into)
-            .collect::<Result<_, _>>()?;
-        Ok(txs.into_iter().map(Arc::new).collect())
+        let wollet = self.inner.lock()?;
+        transactions_with(&wollet, offset, limit)
     }
 
     /// Get all the wallet transaction
@@ -210,14 +188,8 @@ impl Wollet {
 
     /// Get the unspent transaction outputs of the wallet
     pub fn utxos(&self) -> Result<Vec<Arc<WalletTxOut>>, LwkError> {
-        Ok(self
-            .inner
-            .lock()?
-            .utxos()?
-            .into_iter()
-            .map(Into::into)
-            .map(Arc::new)
-            .collect())
+        let wollet = self.inner.lock()?;
+        utxos_with(&wollet)
     }
 
     /// Get all the transaction outputs of the wallet, both spent and unspent
@@ -234,17 +206,15 @@ impl Wollet {
 
     /// Finalize a PSET, returning a new PSET with the finalized inputs
     pub fn finalize(&self, pset: &Pset) -> Result<Arc<Pset>, LwkError> {
-        let mut pset = pset.inner();
+        let pset = pset.inner();
         let wollet = self.inner.lock()?;
-        wollet.finalize(&mut pset)?;
-        Ok(Arc::new(pset.into()))
+        finalize_with(&wollet, pset)
     }
 
     /// Get the PSET details with respect to the wallet
     pub fn pset_details(&self, pset: &Pset) -> Result<Arc<PsetDetails>, LwkError> {
         let wollet = self.inner.lock()?;
-        let details = wollet.get_details(&pset.inner())?;
-        Ok(Arc::new(details.into()))
+        pset_details_with(&wollet, &pset.inner())
     }
 
     /// Add wallet details to the PSET
@@ -329,6 +299,226 @@ impl Wollet {
             .map(Into::into)
             .map(Arc::new)
             .collect())
+    }
+}
+
+/// Apply `update` to a (locked) wallet, shared by the sync and the async paths
+fn apply_update_with(
+    wollet: &mut lwk_wollet::Wollet,
+    update: lwk_wollet::Update,
+) -> Result<(), LwkError> {
+    wollet.apply_update(update)?;
+    Ok(())
+}
+
+/// Apply `tx` to a (locked) wallet, shared by the sync and the async paths
+fn apply_transaction_with(
+    wollet: &mut lwk_wollet::Wollet,
+    tx: lwk_wollet::elements::Transaction,
+) -> Result<(), LwkError> {
+    wollet.apply_transaction(tx)?;
+    Ok(())
+}
+
+/// Paginated transactions of a (locked) wallet, shared by the sync and the async paths
+fn transactions_with(
+    wollet: &lwk_wollet::Wollet,
+    offset: u32,
+    limit: u32,
+) -> Result<Vec<Arc<WalletTx>>, LwkError> {
+    let opt = lwk_wollet::TxsOpt {
+        offset: Some(offset as usize),
+        limit: Some(limit as usize),
+        // skip transactions that cannot be unblinded by the wollet (default)
+        with_cannot_unblind: false,
+        ..Default::default()
+    };
+    let txs: Vec<WalletTx> = wollet
+        .txs(&opt)?
+        .into_iter()
+        .map(TryInto::try_into)
+        .collect::<Result<_, _>>()?;
+    Ok(txs.into_iter().map(Arc::new).collect())
+}
+
+/// Address of a (locked) wallet, shared by the sync and the async paths
+fn address_with(
+    wollet: &lwk_wollet::Wollet,
+    index: Option<u32>,
+) -> Result<Arc<AddressResult>, LwkError> {
+    Ok(Arc::new(wollet.address(index)?.into()))
+}
+
+/// Balance of a (locked) wallet, shared by the sync and the async paths
+fn balance_with(wollet: &lwk_wollet::Wollet) -> Result<HashMap<AssetId, u64>, LwkError> {
+    let m: HashMap<_, _> = wollet
+        .balance()?
+        .as_ref()
+        .clone()
+        .into_iter()
+        .map(|(k, v)| (k.into(), v))
+        .collect();
+    Ok(m)
+}
+
+/// UTXOs of a (locked) wallet, shared by the sync and the async paths
+fn utxos_with(wollet: &lwk_wollet::Wollet) -> Result<Vec<Arc<WalletTxOut>>, LwkError> {
+    Ok(wollet
+        .utxos()?
+        .into_iter()
+        .map(Into::into)
+        .map(Arc::new)
+        .collect())
+}
+
+/// Finalized `pset` against a (locked) wallet, shared by the sync and the
+/// async paths
+fn finalize_with(
+    wollet: &lwk_wollet::Wollet,
+    mut pset: lwk_wollet::elements::pset::PartiallySignedTransaction,
+) -> Result<Arc<Pset>, LwkError> {
+    wollet.finalize(&mut pset)?;
+    Ok(Arc::new(pset.into()))
+}
+
+/// PSET details against a (locked) wallet, shared by the sync and the async
+/// paths
+fn pset_details_with(
+    wollet: &lwk_wollet::Wollet,
+    pset: &lwk_wollet::elements::pset::PartiallySignedTransaction,
+) -> Result<Arc<PsetDetails>, LwkError> {
+    Ok(Arc::new(wollet.get_details(pset)?.into()))
+}
+
+#[cfg(feature = "esplora_async")]
+#[uniffi::export(async_runtime = "tokio")]
+impl Wollet {
+    /// Async version of `address()`: runs the same operation on Tokio's
+    /// blocking pool, so the calling thread is not blocked. Cancelling the
+    /// call does not stop the operation once dispatched.
+    pub async fn address_async(&self, index: Option<u32>) -> Result<Arc<AddressResult>, LwkError> {
+        let wollet = self.inner_arc();
+        run_blocking(move || {
+            let wollet = wollet.lock()?;
+            address_with(&wollet, index)
+        })
+        .await
+    }
+
+    /// Async version of `apply_update()`: runs the same operation on Tokio's
+    /// blocking pool, so the calling thread is not blocked by the encrypted
+    /// state I/O. Caller-provided (custom) store callbacks run on a pool
+    /// thread **with the wallet locked**, unlike `apply_update()` where they
+    /// run on the calling thread: an implementation must not call back into
+    /// the same wallet, nor block waiting for another `*_async` call (the
+    /// pool is capped at 8 threads; see [`crate::ForeignStore`]). Cancelling
+    /// the call does not stop the operation once dispatched: a cancelled
+    /// apply still applies and persists.
+    pub async fn apply_update_async(&self, update: &Update) -> Result<(), LwkError> {
+        let update: lwk_wollet::Update = update.into();
+        let wollet = self.inner_arc();
+        run_blocking(move || {
+            let mut wollet = wollet.lock()?;
+            apply_update_with(&mut wollet, update)
+        })
+        .await
+    }
+
+    /// Async version of `apply_transaction()`: runs the same operation on
+    /// Tokio's blocking pool, so the calling thread is not blocked by the
+    /// encrypted state I/O. Caller-provided (custom) store callbacks run on
+    /// a pool thread **with the wallet locked**, unlike `apply_transaction()`
+    /// where they run on the calling thread: an implementation must not call
+    /// back into the same wallet, nor block waiting for another `*_async`
+    /// call (the pool is capped at 8 threads; see [`crate::ForeignStore`]).
+    /// Cancelling the call does not stop the operation once dispatched: a
+    /// cancelled apply still applies and persists.
+    pub async fn apply_transaction_async(&self, tx: &Transaction) -> Result<(), LwkError> {
+        let tx: lwk_wollet::elements::Transaction = tx.into();
+        let wollet = self.inner_arc();
+        run_blocking(move || {
+            let mut wollet = wollet.lock()?;
+            apply_transaction_with(&mut wollet, tx)
+        })
+        .await
+    }
+
+    /// Async version of `balance()`: runs the same operation on Tokio's
+    /// blocking pool, so the calling thread is not blocked. Cancelling the
+    /// call does not stop the operation once dispatched.
+    pub async fn balance_async(&self) -> Result<HashMap<AssetId, u64>, LwkError> {
+        let wollet = self.inner_arc();
+        run_blocking(move || {
+            let wollet = wollet.lock()?;
+            balance_with(&wollet)
+        })
+        .await
+    }
+
+    /// Async version of `transactions()`: runs the same operation on Tokio's
+    /// blocking pool, so the calling thread is not blocked. Cancelling the
+    /// call does not stop the operation once dispatched.
+    pub async fn transactions_async(&self) -> Result<Vec<Arc<WalletTx>>, LwkError> {
+        let wollet = self.inner_arc();
+        run_blocking(move || {
+            let wollet = wollet.lock()?;
+            transactions_with(&wollet, 0, u32::MAX)
+        })
+        .await
+    }
+
+    /// Async version of `transactions_paginated()`: runs the same operation
+    /// on Tokio's blocking pool, so the calling thread is not blocked.
+    /// Cancelling the call does not stop the operation once dispatched.
+    pub async fn transactions_paginated_async(
+        &self,
+        offset: u32,
+        limit: u32,
+    ) -> Result<Vec<Arc<WalletTx>>, LwkError> {
+        let wollet = self.inner_arc();
+        run_blocking(move || {
+            let wollet = wollet.lock()?;
+            transactions_with(&wollet, offset, limit)
+        })
+        .await
+    }
+
+    /// Async version of `utxos()`: runs the same operation on Tokio's
+    /// blocking pool, so the calling thread is not blocked. Cancelling the
+    /// call does not stop the operation once dispatched.
+    pub async fn utxos_async(&self) -> Result<Vec<Arc<WalletTxOut>>, LwkError> {
+        let wollet = self.inner_arc();
+        run_blocking(move || {
+            let wollet = wollet.lock()?;
+            utxos_with(&wollet)
+        })
+        .await
+    }
+
+    /// Async version of `finalize()`: runs the same operation on Tokio's
+    /// blocking pool, so the calling thread is not blocked. Cancelling the
+    /// call does not stop the operation once dispatched.
+    pub async fn finalize_async(&self, pset: &Pset) -> Result<Arc<Pset>, LwkError> {
+        let pset = pset.inner();
+        let wollet = self.inner_arc();
+        run_blocking(move || {
+            let wollet = wollet.lock()?;
+            finalize_with(&wollet, pset)
+        })
+        .await
+    }
+
+    /// Async version of `pset_details()`: runs the same operation on Tokio's
+    /// blocking pool, so the calling thread is not blocked. Cancelling the
+    /// call does not stop the operation once dispatched.
+    pub async fn pset_details_async(&self, pset: &Pset) -> Result<Arc<PsetDetails>, LwkError> {
+        let pset_inner = pset.inner();
+        let wollet = self.inner_arc();
+        run_blocking(move || {
+            let wollet = wollet.lock()?;
+            pset_details_with(&wollet, &pset_inner)
+        })
+        .await
     }
 }
 
@@ -447,5 +637,131 @@ mod tests {
             }
         }
         assert!(found_redeposit, "the redeposit transaction was not found");
+    }
+
+    /// Concurrent sync and async callers on one wallet, from several OS
+    /// threads: every caller sees the same state and none panics or wedges
+    /// on the wallet mutex.
+    #[cfg(feature = "esplora_async")]
+    #[test]
+    fn async_operations_concurrent_callers() {
+        let network = Network::testnet();
+        let desc =
+            WolletDescriptor::new(lwk_test_util::wollet_descriptor_many_transactions()).unwrap();
+        let update = Update::new(&lwk_test_util::update_test_vector_many_transactions()).unwrap();
+        let wollet = Wollet::new(&network, &desc, None).unwrap();
+        wollet.apply_update(&update).unwrap();
+        let expected = wollet.balance().unwrap();
+
+        std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for _ in 0..4 {
+                let wal = &wollet;
+                let expected = &expected;
+                handles.push(scope.spawn(move || {
+                    let rt = tokio::runtime::Builder::new_multi_thread()
+                        .worker_threads(1)
+                        .build()
+                        .unwrap();
+                    assert_eq!(rt.block_on(wal.balance_async()).unwrap(), *expected);
+                    assert_eq!(
+                        rt.block_on(wal.address_async(Some(0)))
+                            .unwrap()
+                            .address()
+                            .to_string(),
+                        wal.address(Some(0)).unwrap().address().to_string()
+                    );
+                }));
+            }
+            // a sync caller on this thread while the async ones run
+            assert_eq!(wollet.balance().unwrap(), expected);
+            for h in handles {
+                h.join().unwrap();
+            }
+        });
+    }
+
+    /// A `*_async` call waits for the wallet lock instead of running
+    /// concurrently with a sync holder of it: while the guard is held the
+    /// async call cannot complete (the dispatched closure blocks on the
+    /// mutex), and it completes with the expected state right after the
+    /// guard is dropped.
+    #[cfg(feature = "esplora_async")]
+    #[test]
+    fn async_operations_wait_for_the_wallet_lock() {
+        use std::time::Duration;
+
+        let network = Network::testnet();
+        let desc =
+            WolletDescriptor::new(lwk_test_util::wollet_descriptor_many_transactions()).unwrap();
+        let update = Update::new(&lwk_test_util::update_test_vector_many_transactions()).unwrap();
+        let wollet = Wollet::new(&network, &desc, None).unwrap();
+        wollet.apply_update(&update).unwrap();
+        let expected = wollet.balance().unwrap();
+
+        let guard = wollet.inner_wollet().unwrap();
+        let wal = std::sync::Arc::clone(&wollet);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
+            tx.send(rt.block_on(wal.balance_async())).unwrap();
+        });
+
+        assert!(
+            rx.recv_timeout(Duration::from_millis(100)).is_err(),
+            "balance_async completed while the wallet lock was held"
+        );
+        drop(guard);
+        let balance = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("balance_async did not complete after the lock was released");
+        assert_eq!(balance.unwrap(), expected);
+    }
+
+    /// Dropping the `apply_update_async` future after dispatch does not
+    /// cancel the work: the detached blocking task still applies the
+    /// update, so the wallet ends in the funded state — and the update is
+    /// persisted, so a wallet reopened from the same datadir sees it too.
+    /// Pins the cancellation behavior documented on the `*_async` methods.
+    #[cfg(feature = "esplora_async")]
+    #[test]
+    fn cancelled_apply_update_async_still_applies() {
+        use std::future::Future;
+
+        let network = Network::testnet();
+        let desc =
+            WolletDescriptor::new(lwk_test_util::wollet_descriptor_many_transactions()).unwrap();
+        let update = Update::new(&lwk_test_util::update_test_vector_many_transactions()).unwrap();
+        let expected_wallet = Wollet::new(&network, &desc, None).unwrap();
+        expected_wallet.apply_update(&update).unwrap();
+        let expected = expected_wallet.balance().unwrap();
+
+        let datadir = tempfile::tempdir().unwrap();
+        let datadir_str = datadir.path().to_str().unwrap().to_string();
+        let wollet = Wollet::new(&network, &desc, Some(datadir_str.clone())).unwrap();
+        // Hold the wallet lock while polling once: the dispatched closure
+        // blocks on it, so dispatch has happened but completion cannot
+        // race the drop, regardless of machine load.
+        let guard = wollet.inner_wollet().unwrap();
+        let mut fut = Box::pin(wollet.apply_update_async(&update));
+        let waker = std::task::Waker::noop();
+        let _ = fut
+            .as_mut()
+            .poll(&mut std::task::Context::from_waker(waker));
+        drop(fut);
+        drop(guard);
+
+        for _ in 0..200 {
+            if wollet.balance().unwrap() == expected {
+                assert_eq!(wollet.transactions().unwrap().len(), 63);
+                let reopened = Wollet::new(&network, &desc, Some(datadir_str)).unwrap();
+                assert_eq!(reopened.balance().unwrap(), expected);
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("cancelled apply_update_async did not apply the update");
     }
 }

@@ -44,6 +44,9 @@ uniffi::build_foreign_language_testcases!(
 #[cfg(all(feature = "foreign_bindings", feature = "esplora_async"))]
 uniffi::build_foreign_language_testcases!("tests/bindings/async_esplora_client.py",);
 
+#[cfg(all(feature = "foreign_bindings", feature = "esplora_async"))]
+uniffi::build_foreign_language_testcases!("tests/bindings/async_blocking.py",);
+
 #[cfg(all(feature = "foreign_bindings", feature = "simplicity"))]
 uniffi::build_foreign_language_testcases!(
     "tests/bindings/simplicity_p2pk.py",

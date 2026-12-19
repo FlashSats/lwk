@@ -44,8 +44,8 @@ jobs:
         run: nix develop --command bash docs/check.sh
       # The tests of the Python bindings run only in the GitLab pipeline. Run this one here too,
       # it needs the regtest services of the nix shell.
-      - name: Test the async Esplora client bindings
-        run: nix develop --command cargo test -p lwk_bindings --features foreign_bindings,test_env --test bindings -- async_esplora_client
+      - name: Test the async client bindings
+        run: nix develop --command cargo test -p lwk_bindings --features foreign_bindings,test_env --test bindings -- async_esplora_client async_blocking
 
   just-swift: # swift framework is built in the lwk-swift repo, here we care `just swift` doesn't brake
       runs-on: macos-15

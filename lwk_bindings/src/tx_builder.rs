@@ -5,6 +5,8 @@ use std::{
 
 use lwk_wollet::UnvalidatedRecipient;
 
+#[cfg(feature = "esplora_async")]
+use crate::async_runtime::run_blocking;
 use crate::{
     types::AssetId, Address, Contract, ExternalUtxo, LwkError, Network, OutPoint, Pset,
     Transaction, ValidatedLiquidexProposal, Wollet,
@@ -17,7 +19,8 @@ pub struct TxBuilder {
     /// Uniffi doesn't allow to accept self and consume the parameter (everything is behind Arc)
     /// So, inside the Mutex we have an option that allow to consume the inner builder and also
     /// to emulate the consumption of this builder after the call to finish.
-    inner: Mutex<Option<lwk_wollet::TxBuilder>>,
+    /// The Arc allows `finish_async()` to move the lock onto Tokio's blocking pool.
+    inner: Arc<Mutex<Option<lwk_wollet::TxBuilder>>>,
 
     /// We are keeping a copy of the network here so that we can read it without lockig the mutex
     network: lwk_common::Network,
@@ -38,7 +41,7 @@ impl TxBuilder {
     #[uniffi::constructor]
     pub fn new(network: &Network) -> Self {
         TxBuilder {
-            inner: Mutex::new(Some(lwk_wollet::TxBuilder::new(network.into()))),
+            inner: Arc::new(Mutex::new(Some(lwk_wollet::TxBuilder::new(network.into())))),
             network: network.into(),
         }
     }
@@ -48,7 +51,7 @@ impl TxBuilder {
         let mut lock = self.inner.lock()?;
         let wollet = wollet.inner_wollet()?;
         let inner = lock.take().ok_or(LwkError::ObjectConsumed)?;
-        Ok(inner.finish(&wollet)?.into())
+        finish_with(inner, &wollet)
     }
 
     /// Build the transaction
@@ -56,7 +59,7 @@ impl TxBuilder {
         let mut lock = self.inner.lock()?;
         let wollet = wollet.inner_wollet()?;
         let inner = lock.take().ok_or(LwkError::ObjectConsumed)?;
-        Ok(inner.finish_for_amp0(&wollet)?.into())
+        finish_for_amp0_with(inner, &wollet)
     }
 
     /// Fee rate in sats/kvb
@@ -350,6 +353,67 @@ impl TxBuilder {
     }
 }
 
+/// Build the PSET from a consumed builder and a locked wallet, shared by
+/// the sync and the async paths
+fn finish_with(
+    builder: lwk_wollet::TxBuilder,
+    wollet: &lwk_wollet::Wollet,
+) -> Result<Pset, LwkError> {
+    Ok(builder.finish(wollet)?.into())
+}
+
+/// Build the AMP0 PSET from a consumed builder and a locked wallet, shared
+/// by the sync and the async paths
+fn finish_for_amp0_with(
+    builder: lwk_wollet::TxBuilder,
+    wollet: &lwk_wollet::Wollet,
+) -> Result<crate::amp0::Amp0Pset, LwkError> {
+    Ok(builder.finish_for_amp0(wollet)?.into())
+}
+
+#[cfg(feature = "esplora_async")]
+#[uniffi::export(async_runtime = "tokio")]
+impl TxBuilder {
+    /// Async version of `finish()`: consumes the builder and runs coin
+    /// selection and proof generation on Tokio's blocking pool, so the
+    /// calling thread is not blocked. Cancelling the call does not stop
+    /// the operation once dispatched: a cancelled call still consumes the
+    /// builder.
+    pub async fn finish_async(&self, wollet: &Wollet) -> Result<Pset, LwkError> {
+        let inner = Arc::clone(&self.inner);
+        let wollet = wollet.inner_arc();
+        run_blocking(move || {
+            // Lock the builder first, then the wallet, like the sync `finish()`
+            let mut lock = inner.lock()?;
+            let wollet = wollet.lock()?;
+            let builder = lock.take().ok_or(LwkError::ObjectConsumed)?;
+            finish_with(builder, &wollet)
+        })
+        .await
+    }
+
+    /// Async version of `finish_for_amp0()`: consumes the builder and runs
+    /// the operation on Tokio's blocking pool, so the calling thread is not
+    /// blocked. Cancelling the call does not stop the operation once
+    /// dispatched: a cancelled call still consumes the builder.
+    pub async fn finish_for_amp0_async(
+        &self,
+        wollet: &Wollet,
+    ) -> Result<crate::amp0::Amp0Pset, LwkError> {
+        let inner = Arc::clone(&self.inner);
+        let wollet = wollet.inner_arc();
+        run_blocking(move || {
+            // Lock the builder first, then the wallet, like the sync
+            // `finish_for_amp0()`
+            let mut lock = inner.lock()?;
+            let wollet = wollet.lock()?;
+            let builder = lock.take().ok_or(LwkError::ObjectConsumed)?;
+            finish_for_amp0_with(builder, &wollet)
+        })
+        .await
+    }
+}
+
 impl TxBuilder {
     fn add_validated_recipient(&self, recipient: lwk_wollet::Recipient) -> Result<(), LwkError> {
         let mut lock = self.inner.lock()?;
@@ -544,5 +608,100 @@ impl ReissuanceRequest {
     fn clone_inner(&self) -> Result<lwk_wollet::ReissuanceRequest, LwkError> {
         let lock = self.inner.lock()?;
         lock.clone().ok_or(LwkError::ObjectConsumed)
+    }
+}
+
+#[cfg(all(test, feature = "esplora_async"))]
+mod tests {
+    use std::future::Future;
+    use std::task::Context;
+
+    use super::*;
+    use crate::WolletDescriptor;
+
+    /// Dropping the `finish_async` future after it dispatched the work does
+    /// not cancel it: the detached blocking task still consumes the builder.
+    /// This pins the cancellation behavior documented on the `*_async`
+    /// methods. The builder state is read directly because the public
+    /// `finish()` would itself consume the builder, win or lose the race.
+    #[test]
+    fn cancelled_finish_async_still_consumes_the_builder() {
+        let network = Network::testnet();
+        let desc_str = lwk_test_util::wollet_descriptor_string2();
+        let desc = WolletDescriptor::new(&desc_str).unwrap();
+        let wollet = Wollet::new(&network, desc.as_ref(), None).unwrap();
+        let builder = TxBuilder::new(&network);
+        let address = wollet.address(Some(0)).unwrap();
+        builder
+            .add_lbtc_recipient(address.address().as_ref(), 1000)
+            .unwrap();
+
+        // Hold the builder lock while polling once: the dispatched closure
+        // blocks on it, so dispatch has happened but completion cannot race
+        // the drop, regardless of machine load.
+        let guard = builder.inner.lock().unwrap();
+        let mut fut = Box::pin(builder.finish_async(&wollet));
+        let waker = std::task::Waker::noop();
+        let _ = fut.as_mut().poll(&mut Context::from_waker(waker));
+        drop(fut);
+        drop(guard);
+
+        for _ in 0..200 {
+            if builder.inner.lock().unwrap().is_none() {
+                // From the outside the consumption is visible like the sync
+                // one: a further `finish()` reports `ObjectConsumed`.
+                assert!(matches!(
+                    builder.finish(&wollet),
+                    Err(LwkError::ObjectConsumed)
+                ));
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("cancelled finish_async did not consume the builder");
+    }
+
+    /// Two concurrent `finish_async()` calls on the same builder: exactly
+    /// one of them takes the builder and proceeds (failing on the empty
+    /// wallet with the insufficient-funds error), the other one sees the
+    /// builder already consumed.
+    #[test]
+    fn concurrent_finish_async_only_one_consumes_the_builder() {
+        let network = Network::testnet();
+        let desc_str = lwk_test_util::wollet_descriptor_string2();
+        let desc = WolletDescriptor::new(&desc_str).unwrap();
+        let wollet = Wollet::new(&network, desc.as_ref(), None).unwrap();
+        let builder = TxBuilder::new(&network);
+        let address = wollet.address(Some(0)).unwrap();
+        builder
+            .add_lbtc_recipient(address.address().as_ref(), 1000)
+            .unwrap();
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .build()
+            .unwrap();
+        let (a, b) = rt.block_on(async move {
+            tokio::join!(builder.finish_async(&wollet), builder.finish_async(&wollet))
+        });
+
+        let consumed = [&a, &b]
+            .iter()
+            .filter(|r| matches!(r, Err(LwkError::ObjectConsumed)))
+            .count();
+        assert_eq!(consumed, 1, "exactly one call must consume: {a:?} {b:?}");
+        for r in [&a, &b] {
+            match r {
+                Err(LwkError::ObjectConsumed) => {}
+                Err(e) => {
+                    assert!(
+                        matches!(e, LwkError::Generic { .. }),
+                        "the winning call must fail on the empty wallet, got {e}"
+                    );
+                    assert!(e.to_string().contains("Insufficient"), "got {e}");
+                }
+                Ok(_) => panic!("finish_async succeeded on an empty wallet: {a:?} {b:?}"),
+            }
+        }
     }
 }

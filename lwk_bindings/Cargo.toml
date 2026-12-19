@@ -42,11 +42,17 @@ name = "lwk"
 default = ["lightning", "esplora_async"]
 foreign_bindings = []
 lightning = ["lwk_boltz", "tokio", "log"]
-# Async Esplora and Waterfalls clients (`AsyncEsploraClient`, `AsyncWaterfallsClient`
-# and their subscriptions). Bindings generators that don't support async functions,
-# like uniffi-bindgen-cpp, need a library built with
+# Async bindings: the async Esplora/Waterfalls clients and the *_async Wollet,
+# TxBuilder and Signer methods. Bindings generators that don't support async
+# functions, like uniffi-bindgen-cpp, need a library built with
 # `--no-default-features --features lightning`.
-esplora_async = ["tokio", "tokio/sync", "tokio/macros", "tokio/rt-multi-thread", "uniffi/tokio"]
+esplora_async = [
+    "tokio",
+    "tokio/sync",
+    "tokio/macros",
+    "tokio/rt-multi-thread",
+    "uniffi/tokio",
+]
 # Experimental: API behind this feature is unstable and may change without notice.
 simplicity = ["lwk_simplicity"]
 # Exposes test environment helpers (LwkTestEnv, LwkTestStore) to foreign bindings.
