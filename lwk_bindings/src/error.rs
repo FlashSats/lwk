@@ -57,6 +57,12 @@ pub enum LwkError {
 
     #[error("rate limited")]
     RateLimited,
+
+    #[error("scan did not complete within the scan timeout")]
+    ScanTimeout,
+
+    #[error("request did not complete within the request timeout")]
+    RequestTimeout,
 }
 
 impl From<lwk_wollet::Error> for LwkError {
@@ -71,6 +77,8 @@ impl From<lwk_wollet::Error> for LwkError {
             lwk_wollet::Error::AuthenticationRequired => LwkError::AuthenticationRequired,
             lwk_wollet::Error::InsufficientCredits => LwkError::InsufficientCredits,
             lwk_wollet::Error::RateLimited => LwkError::RateLimited,
+            lwk_wollet::Error::ScanTimeout(_) => LwkError::ScanTimeout,
+            lwk_wollet::Error::Reqwest(e) if e.is_timeout() => LwkError::RequestTimeout,
             other => LwkError::Generic {
                 msg: format!("{other:?}"),
             },

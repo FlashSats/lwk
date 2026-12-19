@@ -15,7 +15,10 @@ attempted up to `max_attempts` times (default 6, with capped exponential
 backoff and jitter, or `Retry-After`). Exhausting attempts surfaces
 `LwkError.RateLimited` for `429` and `LwkError.EsploraHttpError` for `503`,
 while `401` and `402` surface `LwkError.AuthenticationRequired` and
-`LwkError.InsufficientCredits`.
+`LwkError.InsufficientCredits`. Timeouts are not retried: a request exceeding
+`timeout` (default 5s, including reading the body) fails with
+`LwkError.RequestTimeout`, a scan exceeding `scan_timeout` (default 10 minutes,
+including retries and downloads) fails with `LwkError.ScanTimeout`.
 
 This script runs offline against local mock HTTP servers. If `ELEMENTSD_EXEC`
 and `ELECTRS_LIQUID_EXEC` are set, it additionally runs the whole flow on
@@ -59,8 +62,19 @@ class MockEsploraHandler(http.server.BaseHTTPRequestHandler):
     gate_entered = None
     gate_release = None
     sse_release = None
+    # When set, every request stalls (is answered only after the event fires,
+    # or never if the client gives up first) so client-side timeouts fire.
+    stall_release = None
+
+    def stall(self):
+        if self.stall_release is not None:
+            self.stall_release.wait(timeout=30)
+            return True
+        return False
 
     def do_GET(self):
+        if self.stall():
+            return
         if self.status is not None:
             self.reply(self.status, self.body)
             return
@@ -87,6 +101,8 @@ class MockEsploraHandler(http.server.BaseHTTPRequestHandler):
             self.reply(404, f"unexpected path: {self.path}")
 
     def do_POST(self):
+        if self.stall():
+            return
         if self.status is not None:
             self.reply(self.status, self.body)
             return
@@ -108,7 +124,7 @@ class MockEsploraHandler(http.server.BaseHTTPRequestHandler):
         pass
 
 
-def mock_esplora(status=None, body="", gate_entered=None, gate_release=None, sse_release=None):
+def mock_esplora(status=None, body="", gate_entered=None, gate_release=None, sse_release=None, stall_release=None):
     """Start a mock Esplora/Waterfalls server, return `(url, server)`."""
     class Handler(MockEsploraHandler):
         pass
@@ -118,6 +134,7 @@ def mock_esplora(status=None, body="", gate_entered=None, gate_release=None, sse
     Handler.gate_entered = gate_entered
     Handler.gate_release = gate_release
     Handler.sse_release = sse_release
+    Handler.stall_release = stall_release
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     server.daemon_threads = True
     threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -138,6 +155,7 @@ async def offline_checks():
     gate_entered = threading.Event()
     gate_release = threading.Event()
     sse_release = threading.Event()
+    stall_release = threading.Event()
 
     url, fast = mock_esplora(sse_release=sse_release)
     gated_url, gated = mock_esplora(gate_entered=gate_entered, gate_release=gate_release)
@@ -146,6 +164,7 @@ async def offline_checks():
     broken_url, broken = mock_esplora(status=500, body="internal error")
     unauth_url, unauth = mock_esplora(status=401, body="unauthorized")
     credits_url, credits = mock_esplora(status=402, body="out of credits")
+    stalled_url, stalled = mock_esplora(stall_release=stall_release)
     try:
         # A client can be built from the server url, or from the same builder
         # `EsploraClient` uses, which gives access to the extra options.
@@ -227,6 +246,62 @@ async def offline_checks():
         except LwkError.InsufficientCredits:
             pass
 
+        # A server that stalls (never completes a response) makes the timeouts
+        # fire, and they surface as the typed `RequestTimeout` / `ScanTimeout`
+        # errors. A timeout fails fast: it is not retried, otherwise every
+        # attempt would stall the same way and multiply the wait.
+
+        # A request exceeding the per-request `timeout` fails with
+        # `LwkError.RequestTimeout`...
+        one_second_timeout = AsyncEsploraClient.from_builder(
+            EsploraClientBuilder(base_url=stalled_url, network=network, timeout=1)
+        )
+        start = time.monotonic()
+        try:
+            await one_second_timeout.tip()
+            raise AssertionError("tip should have failed with RequestTimeout")
+        except LwkError.RequestTimeout:
+            pass
+        elapsed = time.monotonic() - start
+        assert 1.0 <= elapsed < 3.0, f"tip took {elapsed:.1f}s to time out"
+
+        # ...while a scan exceeding `scan_timeout` fails with
+        # `LwkError.ScanTimeout` even with a much larger per-request timeout.
+        scan_timeout_client = AsyncEsploraClient.from_builder(
+            EsploraClientBuilder(
+                base_url=stalled_url, network=network, timeout=255, scan_timeout=1
+            )
+        )
+        start = time.monotonic()
+        try:
+            await scan_timeout_client.full_scan(wollet)
+            raise AssertionError("full_scan should have failed with ScanTimeout")
+        except LwkError.ScanTimeout:
+            pass
+        elapsed = time.monotonic() - start
+        assert 1.0 <= elapsed < 3.0, f"full_scan took {elapsed:.1f}s to time out"
+
+        # The OAuth token fetch is bounded by the per-request timeout too:
+        # a stalled token endpoint fails the request with `RequestTimeout`.
+        stalled_oauth = AsyncEsploraClient.from_builder(
+            EsploraClientBuilder(
+                base_url=stalled_url,
+                network=network,
+                timeout=1,
+                    token_provider=TokenProvider.BLOCKSTREAM(
+                        url=stalled_url, client_id="id", client_secret="secret"
+                    ),
+            )
+        )
+        start = time.monotonic()
+        try:
+            await stalled_oauth.tip()
+            raise AssertionError("tip should have failed with RequestTimeout")
+        except LwkError.RequestTimeout:
+            pass
+        elapsed = time.monotonic() - start
+        assert 1.0 <= elapsed < 3.0, f"token fetch took {elapsed:.1f}s to time out"
+
         # A pending scan neither blocks the calling thread, locks the wallet,
         # nor blocks concurrent `tip()` calls on the *same* client.
         gated_client = AsyncEsploraClient.from_url(gated_url, network)
@@ -262,6 +337,10 @@ async def offline_checks():
         gate_release.set()
         assert (await gated_client.tip()).height() == 42
 
+        # The wallet is still usable and the same client still completes scans.
+        wollet.balance()
+        assert await gated_client.full_scan(wollet) is None
+
         # `AsyncWaterfallsClient` and `AsyncWaterfallsSubscription` work asynchronously too.
         wf_client = AsyncWaterfallsClient.from_builder(
             WaterfallsClientBuilder(base_url=url, network=network)
@@ -284,7 +363,8 @@ async def offline_checks():
     finally:
         sse_release.set()
         gate_release.set()
-        for server in (fast, gated, rate_limited, unavail, broken, unauth, credits):
+        stall_release.set()
+        for server in (fast, gated, rate_limited, unavail, broken, unauth, credits, stalled):
             stop(server)
 
 
