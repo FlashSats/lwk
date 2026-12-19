@@ -205,6 +205,10 @@ pub struct EsploraClientBuilder {
     waterfalls: bool,
     #[uniffi(default = None)]
     concurrency: Option<u32>,
+    /// Timeout in seconds of a single HTTP request, including reading its
+    /// body. Default is 5 seconds. A request that exceeds it fails with
+    /// `LwkError.RequestTimeout` and is not retried.
+    /// Does not apply to `subscribe()` subscriptions.
     #[uniffi(default = None)]
     timeout: Option<u8>,
     #[uniffi(default = false)]
@@ -215,7 +219,10 @@ pub struct EsploraClientBuilder {
     /// Token provider for authenticated Esplora and Waterfalls backends
     #[uniffi(default = None)]
     token_provider: Option<TokenProvider>,
-    /// Maximum duration in seconds of a scan, default is 10 minutes
+    /// Maximum duration in seconds of a scan, default is 10 minutes. Unlike
+    /// `timeout`, this covers the whole scan including retries, backoff,
+    /// `Retry-After` waits and downloads; a scan exceeding it fails with
+    /// `LwkError.ScanTimeout`.
     #[uniffi(default = None)]
     scan_timeout: Option<u32>,
     /// Maximum size in bytes of a single response, default is 64 MiB
@@ -247,6 +254,10 @@ pub struct WaterfallsClientBuilder {
     network: Arc<Network>,
     #[uniffi(default = None)]
     concurrency: Option<u32>,
+    /// Timeout in seconds of a single HTTP request, including reading its
+    /// body. Default is 5 seconds. A request that exceeds it fails with
+    /// `LwkError.RequestTimeout` and is not retried.
+    /// Does not apply to `subscribe()` subscriptions.
     #[uniffi(default = None)]
     timeout: Option<u8>,
     #[uniffi(default = false)]
@@ -257,7 +268,10 @@ pub struct WaterfallsClientBuilder {
     /// Token provider for authenticated Waterfalls backends
     #[uniffi(default = None)]
     token_provider: Option<TokenProvider>,
-    /// Maximum duration in seconds of a scan, default is 10 minutes
+    /// Maximum duration in seconds of a scan, default is 10 minutes. Unlike
+    /// `timeout`, this covers the whole scan including retries, backoff,
+    /// `Retry-After` waits and downloads; a scan exceeding it fails with
+    /// `LwkError.ScanTimeout`.
     #[uniffi(default = None)]
     scan_timeout: Option<u32>,
     /// Maximum size in bytes of a single response, default is 64 MiB
@@ -380,8 +394,8 @@ impl From<WaterfallsClientBuilder> for lwk_wollet::clients::WaterfallsClientBuil
 ///
 /// The methods of `EsploraClient` wait for the answer of the server on the calling thread, which
 /// on mobile is often the UI thread. The methods of this client run on a background runtime
-/// (`suspend fun` in Kotlin, `async` in Swift, coroutines in Python, `Task` in C#), so they
-/// never block the calling thread.
+/// (`suspend fun` in Kotlin, `async` in Swift, coroutines in Python, `Task` in C#, `Promise` in
+/// React Native), so they never block the calling thread.
 ///
 /// It can also use the [waterfalls](https://github.com/RCasatta/waterfalls) endpoint to speed up
 /// the scan if supported by the server.
@@ -392,6 +406,12 @@ impl From<WaterfallsClientBuilder> for lwk_wollet::clients::WaterfallsClientBuil
 /// While a scan is running the wallet is not locked (`balance()`, `address()`, etc. keep
 /// answering), and `tip()`, `broadcast()`, and `has_txs()` on the same client run concurrently
 /// without waiting for the scan.
+///
+/// Cancelling a call by dropping the returned future (coroutine or `Task` cancellation, or
+/// aborting the `AbortSignal` in React Native) stops it at the next await point. All the async
+/// methods of this client (`full_scan()`, `full_scan_to_index()`, `broadcast()`, `tip()`,
+/// `has_txs()`) behave this way. The README documents the React Native `{ signal }`/`AbortError`
+/// specifics.
 #[cfg(feature = "esplora_async")]
 #[derive(uniffi::Object)]
 pub struct AsyncEsploraClient {
@@ -414,8 +434,8 @@ impl std::fmt::Debug for AsyncEsploraClient {
 ///
 /// The methods of `WaterfallsClient` wait for the answer of the server on the calling thread,
 /// which on mobile is often the UI thread. The methods of this client run on a background
-/// runtime (`suspend fun` in Kotlin, `async` in Swift, coroutines in Python, `Task` in C#), so
-/// they never block the calling thread.
+/// runtime (`suspend fun` in Kotlin, `async` in Swift, coroutines in Python, `Task` in C#,
+/// `Promise` in React Native), so they never block the calling thread.
 ///
 /// Compared to `AsyncEsploraClient`, scans use the Waterfalls descriptor endpoint when the
 /// server supports it, so they complete in far fewer roundtrips.
@@ -426,6 +446,12 @@ impl std::fmt::Debug for AsyncEsploraClient {
 /// While a scan is running the wallet is not locked (`balance()`, `address()`, etc. keep
 /// answering), and `tip()`, `broadcast()`, and `has_txs()` on the same client run concurrently
 /// without waiting for the scan.
+///
+/// Cancelling a call by dropping the returned future (coroutine or `Task` cancellation, or
+/// aborting the `AbortSignal` in React Native) stops it at the next await point. All the async
+/// methods of this client (`full_scan()`, `full_scan_to_index()`, `broadcast()`, `tip()`,
+/// `has_txs()`) behave this way. The README documents the React Native `{ signal }`/`AbortError`
+/// specifics.
 #[cfg(feature = "esplora_async")]
 #[derive(uniffi::Object)]
 pub struct AsyncWaterfallsClient {
@@ -567,6 +593,9 @@ impl AsyncEsploraClient {
     }
 
     /// Broadcast a transaction to the network so that a miner can include it in a block.
+    ///
+    /// Cancelling the call stops waiting at the next await point, but a request
+    /// already transmitted is not unsent: the transaction may still be broadcast.
     pub async fn broadcast(&self, tx: &Transaction) -> Result<Arc<Txid>, LwkError> {
         let client = self.inner.clone();
         let tx: lwk_wollet::elements::Transaction = tx.as_ref().clone();
@@ -667,6 +696,9 @@ impl AsyncWaterfallsClient {
     }
 
     /// Broadcast a transaction to the network so that a miner can include it in a block.
+    ///
+    /// Cancelling the call stops waiting at the next await point, but a request
+    /// already transmitted is not unsent: the transaction may still be broadcast.
     pub async fn broadcast(&self, tx: &Transaction) -> Result<Arc<Txid>, LwkError> {
         let client = self.inner.clone();
         let tx: lwk_wollet::elements::Transaction = tx.as_ref().clone();
