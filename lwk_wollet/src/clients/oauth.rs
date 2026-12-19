@@ -43,13 +43,17 @@ async fn read_error_body(response: Response) -> String {
 }
 
 /// Fetches an OAuth2 access token using client credentials flow
+///
+/// `timeout` bounds the whole request (including reading the body) when `Some`,
+/// mirroring how the Esplora client applies its per-request timeout.
 pub(crate) async fn fetch_oauth_token(
     client: &reqwest::Client,
     url: &str,
     client_id: &str,
     client_secret: &str,
+    timeout: Option<std::time::Duration>,
 ) -> Result<String, Error> {
-    let response = client
+    let builder = client
         .post(url)
         .header("Content-Type", "application/x-www-form-urlencoded")
         .form(&[
@@ -57,9 +61,12 @@ pub(crate) async fn fetch_oauth_token(
             ("client_secret", client_secret),
             ("grant_type", "client_credentials"),
             ("scope", "openid"),
-        ])
-        .send()
-        .await?;
+        ]);
+    let builder = match timeout {
+        Some(timeout) => builder.timeout(timeout),
+        None => builder,
+    };
+    let response = builder.send().await?;
 
     // Surface OAuth/HTTP errors from the token endpoint (e.g. a 401 with
     // `{"error":"invalid_client"}` for bad credentials) instead of falling
@@ -97,7 +104,9 @@ pub(crate) fn fetch_oauth_token_blocking(
         let rt = tokio::runtime::Runtime::new()?;
         rt.block_on(async {
             let client = reqwest::Client::new();
-            fetch_oauth_token(&client, &url, &client_id, &client_secret).await
+            // No timeout: this path (the Electrum-OIDC client) has no per-request
+            // timeout configured anywhere to mirror.
+            fetch_oauth_token(&client, &url, &client_id, &client_secret, None).await
         })
     })
     .join()
