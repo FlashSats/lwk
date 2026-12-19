@@ -99,13 +99,16 @@ pub struct EsploraClient {
     max_attempts: u32,
 }
 
-// Manual `Debug` that redacts the cached OAuth token: the derived one would print
-// the `Mutex<Option<String>>` content, leaking credentials into logs or error
-// output. It mirrors how `TokenProvider` redacts its own secret fields.
+// Manual `Debug` that redacts the cached OAuth token and the `reqwest::Client`:
+// the derived one would print the `Mutex<Option<String>>` content, leaking
+// credentials into logs or error output, and would print the client's
+// `default_headers`, which is where caller-provided request headers (possibly
+// containing an `Authorization` value) land. It mirrors how `TokenProvider`
+// redacts its own secret fields.
 impl std::fmt::Debug for EsploraClient {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("EsploraClient")
-            .field("client", &self.client)
+            .field("client", &"<redacted>")
             .field("base_url", &self.base_url)
             .field("tip_hash_url", &self.tip_hash_url)
             .field("broadcast_url", &self.broadcast_url)
@@ -1703,14 +1706,20 @@ mod tests {
         assert_eq!(client.requests(), 1);
     }
 
-    /// The cached OAuth token must never appear in the client `Debug` output.
+    /// The cached OAuth token and the request headers must never appear in
+    /// the client `Debug` output.
     #[tokio::test]
     async fn debug_does_not_leak_cached_token() {
         let sentinel = "sentinel-oauth-token";
-        let client = EsploraClient::new(Network::Liquid, "http://example.com");
+        let header_sentinel = "sentinel-authorization-header";
+        let client = EsploraClientBuilder::new("http://example.com", Network::Liquid)
+            .header("Authorization".to_string(), header_sentinel.to_string())
+            .build()
+            .unwrap();
         *client.token.lock().await = Some(sentinel.to_string());
         let debug = format!("{client:?}");
         assert!(!debug.contains(sentinel), "{debug}");
+        assert!(!debug.contains(header_sentinel), "{debug}");
     }
 
     /// The default builder makes exactly 6 attempts against a server that keeps

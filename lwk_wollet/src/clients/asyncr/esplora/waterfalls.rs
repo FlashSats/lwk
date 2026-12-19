@@ -369,17 +369,21 @@ mod tests {
         lwk_test_util::TEST_DESCRIPTOR.parse().unwrap()
     }
 
-    /// The cached OAuth token must never appear in the client `Debug` output:
-    /// `WaterfallsClient` wraps the token-bearing Esplora client.
+    /// The cached OAuth token and the request headers must never appear in
+    /// the client `Debug` output: `WaterfallsClient` wraps the token-bearing
+    /// Esplora client.
     #[tokio::test]
     async fn debug_does_not_leak_cached_token() {
         let sentinel = "sentinel-oauth-token";
+        let header_sentinel = "sentinel-authorization-header";
         let client = WaterfallsClientBuilder::new("http://example.com", Network::Liquid)
+            .header("Authorization".to_string(), header_sentinel.to_string())
             .build()
             .unwrap();
         *client.inner.token.lock().await = Some(sentinel.to_string());
         let debug = format!("{client:?}");
         assert!(!debug.contains(sentinel), "{debug}");
+        assert!(!debug.contains(header_sentinel), "{debug}");
     }
 
     fn serve_sequential_sse_responses(
