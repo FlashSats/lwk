@@ -6,6 +6,14 @@ use crate::LwkError;
 ///
 /// Keys are strings to allow namespacing (e.g., "Liquid:Tx:abcd1234").
 /// Values are byte arrays for flexibility in serialization.
+///
+/// Implementations must be thread-safe and may be called concurrently:
+/// synchronous wallet methods call them on the caller's thread, while the
+/// `*_async` wallet methods call them on Tokio blocking-pool threads **with
+/// the wallet locked**. An implementation must therefore never call back
+/// into the same wallet, nor block waiting for another `*_async` call:
+/// UNVERIFIED: with the pool capped at 8 threads, enough such waits can
+/// starve the pool and deadlock the process.
 #[uniffi::export(with_foreign)]
 pub trait ForeignStore: Send + Sync {
     /// Retrieve a value by key.

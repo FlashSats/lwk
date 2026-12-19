@@ -93,7 +93,7 @@ impl Amp2 {
     ) -> Result<Amp2Descriptor, LwkError> {
         Ok(self
             .inner
-            .elip153_from_signer(&signer.inner, account_num)?
+            .elip153_from_signer(&*signer.inner, account_num)?
             .into())
     }
 

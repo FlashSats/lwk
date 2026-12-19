@@ -44,6 +44,7 @@ It's a simple make-like tool, you can either install the tool or copy-paste the 
 * [AMP2](./tests/bindings/amp2.py) Creates an AMP2 wallet
 * [External unblind](./tests/bindings/external_unblind.py) Add an external (not belonging to the wallet) unblinded output to a PSET
 * [Async Esplora client](./tests/bindings/async_esplora_client.py) Scans, broadcasts, subscribes to Waterfalls updates and reads the chain tip without blocking the calling thread, and handles HTTP/rate-limit errors
+* [Async blocking ops](./tests/bindings/async_blocking.py) Checks offline parity of the async `*_async` variants of `Wollet`, `TxBuilder` and `Signer` with their synchronous counterparts
 
 ### Build Python wheel
 
@@ -213,7 +214,7 @@ cover builds made in a different directory or environment.
 ## Features
 
 * `lightning` (default): the Boltz (Lightning) types and methods
-* `esplora_async` (default): `AsyncEsploraClient`, `AsyncWaterfallsClient`, `AsyncWaterfallsSubscription`, and `AsyncWaterfallsReconnectingSubscription`, whose methods run on a background runtime without blocking the calling thread. Disable it when generating bindings with a generator that does not support async functions, like the C++ one
+* `esplora_async` (default): `AsyncEsploraClient`, `AsyncWaterfallsClient`, `AsyncWaterfallsSubscription`, and `AsyncWaterfallsReconnectingSubscription`, whose methods run on a background runtime without blocking the calling thread. It also enables the `*_async` variants of `Wollet`, `TxBuilder` and `Signer` (`address_async()`, `apply_update_async()`, `finish_async()`, `sign_async()`, ...), running the same operations of the synchronous methods on Tokio's blocking pool. Wallet construction (`Wollet::new()`/`build()`) has no async form yet. The Go bindings expose them as blocking methods and the C++ ones don't include them. Cancelling a `*_async` call does not stop work already dispatched to the pool: it runs to completion, so a cancelled `finish_async()` still consumes the builder. Disable it when generating bindings with a generator that does not support async functions, like the C++ one. The wasm bindings are unchanged; runtime behavior beyond Python is UNVERIFIED.
 * `simplicity`: the experimental Simplicity API
 * `test_env`: the test environment helpers `LwkTestEnv` and `LwkTestStore`
 * `foreign_bindings`: used to run the tests in `tests/bindings`

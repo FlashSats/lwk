@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+* Security: the `Debug` output of the async Esplora/Waterfalls clients no longer prints the inner `reqwest::Client`, whose `default_headers` may contain an `Authorization` value set by the caller (e.g. via `EsploraClientBuilder::header()`).
 * `Wollet` default `merge_threshold` is now `Some(1)` (was `None`): now by default `Wollet`'s `Update`s are merged into a single one. To support this, `WolletBuilder`'s default (unconfigured) updates store changed from `FakeStore` to `MemoryStore`.
 * Breaking: `IssuanceDetails` fields are private, read them with the new getters; `asset_amount` and `token_amount` are replaced by `asset_satoshi()`, `token_satoshi()`, `asset_is_confidential()` and `token_is_confidential()`.
 * `Wollet::issuances()` unblinds confidential (re)issuance amounts made by Elements Core with the wallet SLIP77 master blinding key.

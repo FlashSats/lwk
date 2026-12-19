@@ -1,3 +1,5 @@
+#[cfg(feature = "esplora_async")]
+use crate::async_runtime::run_blocking;
 use crate::{
     DerivationPath, DescriptorPublicKey, LwkError, Mnemonic, Network, Pset, WolletDescriptor,
 };
@@ -112,7 +114,7 @@ impl Bip {
 /// A Software signer, wrapper over [`lwk_signer::SwSigner`]
 #[derive(uniffi::Object)]
 pub struct Signer {
-    pub(crate) inner: lwk_signer::SwSigner,
+    pub(crate) inner: Arc<lwk_signer::SwSigner>,
 }
 
 #[uniffi::export]
@@ -121,14 +123,18 @@ impl Signer {
     #[uniffi::constructor]
     pub fn new(mnemonic: &Mnemonic, network: &Network) -> Result<Arc<Self>, LwkError> {
         let inner = lwk_signer::SwSigner::new_with_network(&mnemonic.to_string(), network.into())?;
-        Ok(Arc::new(Self { inner }))
+        Ok(Arc::new(Self {
+            inner: Arc::new(inner),
+        }))
     }
 
     /// Generate a new random software signer
     #[uniffi::constructor]
     pub fn random(network: &Network) -> Result<Arc<Self>, LwkError> {
         let (inner, _mnemonic) = lwk_signer::SwSigner::random_with_network(network.into())?;
-        Ok(Arc::new(Self { inner }))
+        Ok(Arc::new(Self {
+            inner: Arc::new(inner),
+        }))
     }
 
     /// Sign the given `pset`
@@ -145,14 +151,8 @@ impl Signer {
         pset: &Pset,
         options: &SignOptions,
     ) -> Result<Arc<Pset>, LwkError> {
-        let mut pset = pset.inner();
-        let added = self.inner.sign_with_options(&mut pset, &options.inner)?;
-        if added == 0 {
-            return Err(LwkError::Generic {
-                msg: "No signature added".into(),
-            });
-        }
-        Ok(Arc::new(pset.into()))
+        let pset = pset.inner();
+        sign_pset(&self.inner, pset, &options.inner)
     }
 
     /// Return the witness public key hash, slip77 descriptor of this signer
@@ -167,7 +167,7 @@ impl Signer {
         blinding_variant: DescriptorBlindingKey,
     ) -> Result<Arc<WolletDescriptor>, LwkError> {
         let desc_str = lwk_common::singlesig_desc(
-            &self.inner,
+            &*self.inner,
             script_variant.into(),
             blinding_variant.into(),
         )?;
@@ -199,7 +199,7 @@ impl Signer {
         let account_type: lwk_common::SSAccountType = account_type
             .parse()
             .map_err(|e: &str| LwkError::Generic { msg: e.to_string() })?;
-        let desc_str = lwk_common::Signer::ss_desc(&self.inner, account_type, account_num)
+        let desc_str = lwk_common::Signer::ss_desc(&*self.inner, account_type, account_num)
             .map_err(|e| LwkError::Generic {
                 msg: format!("{e:?}"),
             })?;
@@ -208,9 +208,9 @@ impl Signer {
 
     /// Return keyorigin and xpub, like "[73c5da0a/84h/1h/0h]tpub..."
     pub fn keyorigin_xpub(&self, bip: &Bip) -> Result<String, LwkError> {
-        let is_mainnet = lwk_common::Signer::is_mainnet(&self.inner)?;
+        let is_mainnet = lwk_common::Signer::is_mainnet(&*self.inner)?;
         Ok(lwk_common::Signer::keyorigin_xpub(
-            &self.inner,
+            &*self.inner,
             bip.inner,
             is_mainnet,
         )?)
@@ -224,13 +224,13 @@ impl Signer {
     /// Derive an xpub at `path`
     pub fn derive_xpub(&self, path: &DerivationPath) -> Result<Arc<DescriptorPublicKey>, LwkError> {
         let fingerprint = self.inner.fingerprint();
-        let xpub = lwk_common::Signer::derive_xpub(&self.inner, &path.into())?;
+        let xpub = lwk_common::Signer::derive_xpub(&*self.inner, &path.into())?;
         DescriptorPublicKey::new(&format!("[{fingerprint}/{path}]{xpub}"))
     }
 
     /// Return the signer slip77 master blinding key
     pub fn slip77_master_blinding_key(&self) -> Result<String, LwkError> {
-        let mbk = lwk_common::Signer::slip77_master_blinding_key(&self.inner)?;
+        let mbk = lwk_common::Signer::slip77_master_blinding_key(&*self.inner)?;
         Ok(format!("slip77({mbk})"))
     }
 
@@ -265,6 +265,50 @@ impl Signer {
     ) -> Result<Arc<Mnemonic>, LwkError> {
         let derived_mnemonic = self.inner.derive_bip85_mnemonic(index, word_count)?;
         Ok(Arc::new(derived_mnemonic.into()))
+    }
+}
+
+/// Sign `pset`, shared by the sync and the async paths: consumes the PSET
+/// and returns the signed one.
+fn sign_pset(
+    signer: &lwk_signer::SwSigner,
+    mut pset: lwk_wollet::elements::pset::PartiallySignedTransaction,
+    options: &lwk_signer::SignOptions,
+) -> Result<Arc<Pset>, LwkError> {
+    let added = signer.sign_with_options(&mut pset, options)?;
+    if added == 0 {
+        return Err(LwkError::Generic {
+            msg: "No signature added".into(),
+        });
+    }
+    Ok(Arc::new(pset.into()))
+}
+
+#[cfg(feature = "esplora_async")]
+#[uniffi::export(async_runtime = "tokio")]
+impl Signer {
+    /// Async version of `sign()`: runs the same signing operation on
+    /// Tokio's blocking pool, so the calling thread is not blocked by
+    /// signing. Cancelling the call does not stop the operation once
+    /// dispatched.
+    pub async fn sign_async(&self, pset: &Pset) -> Result<Arc<Pset>, LwkError> {
+        self.sign_with_options_async(pset, &SignOptions::default())
+            .await
+    }
+
+    /// Async version of `sign_with_options()`: runs the same signing
+    /// operation on Tokio's blocking pool, so the calling thread is not
+    /// blocked by signing. Cancelling the call does not stop the operation
+    /// once dispatched.
+    pub async fn sign_with_options_async(
+        &self,
+        pset: &Pset,
+        options: &SignOptions,
+    ) -> Result<Arc<Pset>, LwkError> {
+        let signer = Arc::clone(&self.inner);
+        let options = options.inner.clone();
+        let pset = pset.inner();
+        run_blocking(move || sign_pset(&signer, pset, &options)).await
     }
 }
 
